@@ -3,8 +3,8 @@
   "version": "6.2.1",
   "description": "中文长篇小说的立项、卷章规划、写作、审稿、记忆查询与只读面板。",
   "license": "GPL-3.0",
-  "skills": "./codex-skills/",
-  "hooks": "./hooks/codex.json",
+  "skills": ["./skills/", "./codex-skills/webnovel-status/"],
+  "hooks": "./codex/hooks.json",
   "interface": {
     "displayName": "Webnovel Writer v6",
     "shortDescription": "用 Codex 管理中文长篇小说、章节审查与故事记忆",

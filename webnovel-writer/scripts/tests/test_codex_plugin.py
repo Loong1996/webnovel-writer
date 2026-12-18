@@ -25,16 +25,22 @@ def test_codex_marketplace_and_shared_workflows():
     claude = read_json(ROOT / ".claude-plugin/plugin.json")
     assert manifest["name"] == plugin["name"] == claude["name"]
     assert manifest["version"] == claude["version"]
+    assert manifest["skills"] == ["./skills/", "./codex-skills/webnovel-status/"]
     shared = {s.parent.name for s in (ROOT / "skills").glob("*/SKILL.md")}
-    entries = {s.parent.name: s for s in (ROOT / manifest["skills"]).glob("*/SKILL.md")}
-    assert entries.keys() == shared | {"webnovel-status"}
+    assert shared == {"webnovel-" + name for name in (
+        "dashboard", "doctor", "init", "learn", "plan", "query", "review", "write"
+    )}
+    assert {p.parent.name for p in (ROOT / "codex-skills").rglob("SKILL.md")} == {"webnovel-status"}
     assert (ROOT / "CODEX.md").is_file()
-    for name, path in entries.items():
-        text = path.read_text(encoding="utf-8")
-        assert f"name: {name}\n" in text
-        assert "../../CODEX.md" in text
+    entries = [p for directory in manifest["skills"] for p in (ROOT / directory).rglob("SKILL.md")]
+    assert len(entries) == len(shared) + 1
+    for path in entries:
+        name = path.parent.name
+        assert f"name: {name}\n" in path.read_text(encoding="utf-8")
         if name in shared:
-            assert f"../../skills/{name}/SKILL.md" in text
+            assert path.samefile(ROOT / "skills" / name / "SKILL.md")
+    assert manifest["hooks"] == "./codex/hooks.json"
+    assert read_json(ROOT / "hooks/hooks.json") != read_json(ROOT / manifest["hooks"])
 
 
 def run_hook(event, payload, cwd):
@@ -63,8 +69,7 @@ def run_hook(event, payload, cwd):
 def test_codex_protects_patch_targets(tmp_path, change):
     patch = f"*** Begin Patch\n{change}\n*** End Patch"
     result = run_hook("PreToolUse", {"tool_name": "apply_patch", "tool_input": {"command": patch}}, tmp_path)
-    assert result.returncode == 2
-    assert json.loads(result.stderr)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert_denied(result)
 
 
 @pytest.mark.parametrize("tool,command", [
@@ -72,19 +77,34 @@ def test_codex_protects_patch_targets(tmp_path, change):
     ("apply_patch", "*** Begin Patch\n*** Update File: .webnovel/state.json\n@@\n-{}\n+{}\n*** End Patch"),
     ("Bash", 'python -X utf8 "scripts/webnovel.py" projections retry --chapter 3'),
     ("Bash", 'Get-Item -LiteralPath ".webnovel/index.db"'),
+    ("Bash", "python -c \"print(open('.webnovel/projection_log.jsonl', 'r').read())\""),
+    ("Bash", "python -c \"sqlite3.connect('file:.webnovel/index.db?mode=ro', uri=True)\""),
 ])
 def test_codex_allows_prose_and_runtime(tmp_path, tool, command):
     result = run_hook("PreToolUse", {"tool_name": tool, "tool_input": {"command": command}}, tmp_path)
     assert result.returncode == 0, result.stderr
+    assert not result.stdout
 
 
 @pytest.mark.parametrize("command", [
     "echo data > .webnovel/index.db",
+    "python -c \"open('.webnovel/index.db','wb').write(b'')\"",
+    "sqlite3 .webnovel/index.db 'DELETE FROM entities'",
     "Set-Content -LiteralPath '.webnovel/memory_scratchpad.json' -Value '{}'",
+    "python scripts/webnovel.py projections retry --chapter 1 && rm .webnovel/index.db",
+    "python -c \"from pathlib import Path; Path('.webnovel/index.db').write_bytes(b'')\"",
 ])
 def test_codex_blocks_direct_shell_writes(tmp_path, command):
     result = run_hook("PreToolUse", {"tool_name": "Bash", "tool_input": {"command": command}}, tmp_path)
-    assert result.returncode == 2
+    assert_denied(result)
+
+
+def assert_denied(result):
+    assert result.returncode == 0, result.stderr
+    decision = json.loads(result.stdout)["hookSpecificOutput"]
+    assert decision["hookEventName"] == "PreToolUse"
+    assert decision["permissionDecision"] == "deny"
+    assert "chapter-commit" in decision["permissionDecisionReason"]
 
 
 @pytest.fixture
@@ -104,7 +124,11 @@ def book(tmp_path, monkeypatch):
 def test_session_start_uses_codex_cwd_and_ignores_other_workspaces(book, tmp_path):
     result = run_hook("SessionStart", {"cwd": str(book / "正文")}, tmp_path)
     assert result.returncode == 0, result.stderr
-    assert "西楼" in result.stdout
+    data = json.loads(result.stdout)["hookSpecificOutput"]
+    assert data["hookEventName"] == "SessionStart"
+    assert "西楼" in data["additionalContext"]
+    assert ROOT.as_posix() in data["additionalContext"]
+    assert "agent_type" in data["additionalContext"]
     # Do not infer an active book just because a workspace contains a single child book.
     assert not run_hook("SessionStart", {"cwd": str(tmp_path)}, book).stdout
     nested = book / "正文"
@@ -207,3 +231,83 @@ def test_diagnostics_agree_after_host_switch(invoke):
         old = json.loads(invoke(*args, module=projections, code=1).out)
         assert old == json.loads(invoke("projections", *args, code=1).out)
         assert old["error"] in ("missing_commit", "invalid_chapter_range")
+
+
+@pytest.mark.parametrize("prompt", [
+    "$webnovel-writer:webnovel-init 新建一本书",
+    "按 /webnovel-plan 规划第一卷",
+    "用 webnovel-write 写开头",
+])
+def test_explicit_skill_in_empty_workspace_receives_codex_mapping(tmp_path, prompt):
+    result = run_hook("UserPromptSubmit", {"cwd": str(tmp_path), "prompt": prompt}, tmp_path)
+    output = json.loads(result.stdout)["hookSpecificOutput"]
+    assert output["hookEventName"] == "UserPromptSubmit"
+    assert ROOT.as_posix() in output["additionalContext"]
+    assert prompt not in output["additionalContext"]
+
+
+def test_prompt_hook_does_not_echo_or_attach_to_unrelated_work(book):
+    for prompt in ("普通脚本测试", "webnovel-write-back", "something-webnovel-review"):
+        result = run_hook("UserPromptSubmit", {"cwd": str(book), "prompt": prompt}, book)
+        assert result.returncode == 0 and not result.stdout and not result.stderr
+
+
+@pytest.mark.parametrize("tool,argument", [
+    ("exec_command", {"cmd": "Remove-Item .webnovel/vectors.db"}),
+    ("Write", {"file_path": ".webnovel/index.db"}),
+    ("Edit", {"path": ".story-system/commits/chapter_010.commit.json"}),
+])
+def test_guard_covers_other_adapter_shapes(tmp_path, tool, argument):
+    assert_denied(run_hook("PreToolUse", {"tool_name": tool, "tool_input": argument}, tmp_path))
+
+
+def agents_cli(directory, *args, code=0):
+    result = subprocess.run(
+        [sys.executable, "-I", "-X", "utf8", str(ROOT / "codex/install_agents.py"),
+         "--agents-dir", str(directory), *args],
+        text=True, capture_output=True, encoding="utf-8", timeout=12,
+    )
+    assert result.returncode == code, (result.stdout, result.stderr)
+    return result
+
+
+def test_codex_agent_install_preserves_the_four_role_bodies_and_is_idempotent(tmp_path):
+    directory = tmp_path / "测试角色 with spaces"
+    agents_cli(directory, "--check", code=1)
+    assert not directory.exists()
+    agents_cli(directory)
+    roles = {"context-agent", "data-agent", "deconstruction-agent", "reviewer"}
+    original = {p.name: p.read_bytes() for p in directory.iterdir()}
+    assert len(original) == len(roles)
+    for role in roles:
+        content = original[f"webnovel-writer-{role}.toml"].decode("utf-8")
+        if sys.version_info >= (3, 11):
+            import tomllib
+            config = tomllib.loads(content)
+        else:
+            config = {k: json.loads(v) for k, v in
+                      (line.split(" = ", 1) for line in content.splitlines() if " = " in line)}
+        assert config["name"] == f"webnovel-writer:{role}"
+        assert set(config) == {"name", "description", "developer_instructions"}
+        body = (ROOT / "agents" / (role + ".md")).read_text(encoding="utf-8").split("\n---\n", 1)[1].strip()
+        assert config["developer_instructions"].endswith(body + "\n")
+        assert ROOT.as_posix() in config["developer_instructions"]
+    assert "0 updated" in agents_cli(directory, "--check").stdout
+    assert "0 updated" in agents_cli(directory).stdout
+    assert {p.name: p.read_bytes() for p in directory.iterdir()} == original
+
+
+def test_codex_agent_install_does_not_overwrite_local_files(tmp_path):
+    target = tmp_path / "webnovel-writer-reviewer.toml"
+    target.write_text("# maintained by the user\n", encoding="utf-8")
+    agents_cli(tmp_path, code=2)
+    assert list(tmp_path.iterdir()) == [target]
+    assert target.read_text(encoding="utf-8") == "# maintained by the user\n"
+    directory = tmp_path / "generated"
+    agents_cli(directory)
+    modified = directory / target.name
+    with modified.open("a", encoding="utf-8") as f:
+        f.write("# local edits\n")
+    agents_cli(directory, "--check", code=2)
+    agents_cli(directory, code=2)
+    assert modified.read_text(encoding="utf-8").endswith("# local edits\n")

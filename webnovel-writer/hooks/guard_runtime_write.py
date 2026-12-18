@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import posixpath
 import re
 import sys
 from pathlib import PurePosixPath, PureWindowsPath
@@ -58,7 +57,7 @@ def _normalized_path(value: object) -> str:
             raw = PurePosixPath(raw).as_posix()
     except Exception:
         pass
-    return posixpath.normpath(raw).lower()
+    return raw.lower()
 
 
 def _deny(message: str) -> int:
@@ -106,9 +105,7 @@ def _looks_like_direct_projection_write(command: str) -> bool:
     if _command_is_runtime_safe(lowered):
         return False
     protected_hit = any(suffix in lowered for suffix in PROTECTED_SUFFIXES)
-    if protected_hit and re.search(
-        r">|\b(out-file|set-content|add-content|copy-item|move-item|remove-item|python|python3)\b", lowered
-    ):
+    if protected_hit and re.search(r"\b(>|out-file|set-content|add-content|copy-item|move-item|python|python3)\b", lowered):
         return True
     if "chapter_commit.py" in lowered and "webnovel.py" not in lowered:
         return True
@@ -124,18 +121,6 @@ def main() -> int:
     tool = _tool_name(payload)
 
     command = str(tool_input.get("command") or "")
-    # Codex reports the entire patch in command, even for Edit/Write matchers.
-    # Only inspect file directives; prose inside a chapter can mention these paths.
-    if tool.lower() == "apply_patch":
-        for line in command.splitlines():
-            directive = re.match(r"^\*\*\* (?:Add File|Update File|Delete File|Move to):\s*(.+)$", line.strip())
-            if directive and _is_protected_path(directive.group(1)):
-                return _deny(
-                    "webnovel-writer blocked a direct patch to a commit or projection. "
-                    "Use webnovel.py chapter-commit or projections retry/replay."
-                )
-        return 0
-
     if tool.lower() == "bash" or command:
         if _looks_like_direct_projection_write(command):
             return _deny(

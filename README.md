@@ -4,7 +4,7 @@
 
 本分支支持 Claude Code 和 Codex（v6），与 v8 的安装方式和书仓格式不同。
 
-**Codex / Orca 用户**　请先看 [Codex 安装与使用](docs/codex.md)。可直接复用 v6 书仓、八个创作技能、Python 引擎和只读 Dashboard。
+**Codex / Orca 用户**　请先看 [Codex 安装与使用](docs/codex.md)。两个宿主直接共用 v6 的八份技能原文、书仓、Python 引擎和只读 Dashboard。Codex 的四个角色与钩子单独适配，安装插件后请按文档注册角色。
 
 [![License](https://img.shields.io/badge/License-GPL%20v3-blue.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-6.2.1-brightgreen.svg)](.claude-plugin/marketplace.json)
