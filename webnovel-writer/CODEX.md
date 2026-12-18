@@ -38,6 +38,12 @@ if ($LASTEXITCODE -ne 0 -or -not $book) { throw '无法定位书仓' }
 - `memory-contract query-rules` 支持 `--domain`。不要传此版本不支持的 `--chapter`。查询历史规则时按返回的 `source_chapter` 筛选并核对对应提交，避免泄露未来剧情。
 - 从插件根启动 `python -X utf8 -m dashboard.server --project-root "<书根>" --no-browser`。仅监听本机。检查 `/api/project/info` 和 `/api/story-runtime/health`。预检使用 CLI 的 `preflight`。新书还没有索引时按实际情况报告。
 
+## 百炼检索适配
+
+- 用户指定使用百炼 Qwen3.7 时，先用 `scripts/bailian_rag.py --project-root "<书根>" status` 确认配置。只读预览为 `reindex --dry-run`。普通写作、检索和审核仍走原版入口。
+- 用户选择启用或切回时，对指定书根运行 `enable` 或 `disable`，保留之前的 `.env` 与索引。不要把密钥放进对话、命令行参数或书仓配置。启用前确认检索资料可外发。
+- `probe` 使用合成数据调用付费接口，`reindex` 会发送已接受的历史资料。仅按授权范围执行，不把配置检查当作联网测试。切换后从已有提交重建索引，不要重新起草历史章节。
+
 ## 写入和恢复
 
 - 不依赖钩子代替原版检查。核对 `run-ledger write-resume`、当前正文、审稿章号和三份提取结果。遇到作者手改或已有提交，遵循原技能的确认和恢复步骤。

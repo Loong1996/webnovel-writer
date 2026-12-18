@@ -68,6 +68,10 @@ Codex 插件单独声明 [codex/hooks.json](../webnovel-writer/codex/hooks.json)
 
 无钩子时可在书架的 `AGENTS.md` 添加一条限定到小说任务的宿主说明，或在请求中指定先读插件根的 [CODEX.md](../webnovel-writer/CODEX.md)。以当前技能路径的上三级目录为插件根。新开会话后检查技能和角色是否加载。
 
+## 可选的百炼检索
+
+[百炼使用指南](bailian.md)说明按书启用 Qwen3.7、使用固定测试句验证连通性、隔离历史索引和恢复原有配置的方法。此扩展不改变默认服务商。
+
 ## 开始写作
 
 已有书稿时直接打开包含 `.webnovel/state.json` 的目录。新书从一个空书架目录开始。可使用完整技能名，或用自然语言描述目标。

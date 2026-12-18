@@ -19,6 +19,10 @@
 | Embedding | `Qwen/Qwen3-Embedding-8B`（ModelScope 托管） |
 | Reranker | `jina-reranker-v3`（Jina AI 托管） |
 
+## 可选的百炼适配
+
+本 fork 可按书启用 [Qwen3.7 标准或 Flash 向量与文字重排](../bailian.md)。独立开关启用时使用 `DASHSCOPE_API_KEY`，关闭后恢复原来的六项检索配置。未选择百炼的书无需操作。
+
 ## 环境变量加载顺序
 
 系统按以下优先级加载配置（靠前的优先）：

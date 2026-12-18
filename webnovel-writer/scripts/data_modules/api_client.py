@@ -28,6 +28,7 @@ import time
 from typing import List, Dict, Any, Optional
 from dataclasses import dataclass
 
+from . import bailian
 from .config import get_config
 
 
@@ -76,6 +77,8 @@ class EmbeddingAPIClient:
         """构建请求 URL"""
         base_url = self.config.embed_base_url.rstrip("/")
         if self.config.embed_api_type == "openai":
+            if bailian.embed_limit(self.config):
+                return f"{bailian.origin(base_url)}/compatible-mode/v1/embeddings"
             # OpenAI 兼容: /v1/embeddings
             if not base_url.endswith("/embeddings"):
                 if base_url.endswith("/v1"):
@@ -120,6 +123,10 @@ class EmbeddingAPIClient:
         """调用 Embedding 服务（带重试机制）"""
         if not texts:
             return []
+
+        limit = bailian.embed_limit(self.config)
+        if limit:
+            return await bailian.embed(self, texts, limit)
 
         # 某些 embedding 端点（如 Gemini）拒绝空字符串，用单空格占位保持索引对齐
         texts = [t if t else " " for t in texts]
@@ -213,6 +220,10 @@ class EmbeddingAPIClient:
         if not texts:
             return []
 
+        if bailian.embed_limit(self.config):
+            # A partial projection must not be reported as a successful chapter.
+            return await self.embed(texts) or []
+
         all_embeddings: List[Optional[List[float]]] = []
         batch_size = self.config.embed_batch_size
 
@@ -273,7 +284,7 @@ class RerankAPIClient:
     def _is_dashscope_url(self, base_url: Optional[str] = None) -> bool:
         """判断当前 Rerank 配置是否指向 DashScope。"""
         url = base_url if base_url is not None else self.config.rerank_base_url
-        return "dashscope" in str(url or "").lower()
+        return bool(bailian.origin(url)) or "dashscope" in str(url or "").lower()
 
     def _is_dashscope_native_rerank_model(self) -> bool:
         """DashScope 原生 rerank 接口使用 input/parameters 请求结构。"""
@@ -311,7 +322,7 @@ class RerankAPIClient:
         return base_url
 
     def _build_dashscope_url(self, base_url: str) -> str:
-        root_url = self._dashscope_endpoint_root(base_url)
+        root_url = bailian.origin(base_url) or self._dashscope_endpoint_root(base_url)
         if self._is_dashscope_native_rerank_model():
             return f"{root_url}/api/v1/services/rerank/text-rerank/text-rerank"
         return f"{root_url}/compatible-api/v1/reranks"
@@ -396,6 +407,8 @@ class RerankAPIClient:
         """调用 Rerank 服务（带重试机制）"""
         if not documents:
             return []
+        if bailian.is_qwen_rerank(self.config):
+            return await bailian.rerank(self, query, documents, top_n)
 
         timeout = self.config.cold_start_timeout if not self._warmed_up else self.config.normal_timeout
         max_retries = getattr(self.config, 'api_max_retries', 3)
