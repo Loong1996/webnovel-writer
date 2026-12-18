@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -31,6 +32,29 @@ def main() -> int:
 
     plugin_root = Path(os.environ.get("CLAUDE_PLUGIN_ROOT") or Path(__file__).resolve().parents[1])
     workspace_root = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    codex = bool(os.environ.get("PLUGIN_ROOT"))
+    if codex:
+        plugin_root = Path(__file__).resolve().parents[1]
+        # Codex can run the hook for unrelated workspaces. Never follow a
+        # last-used book or scan sibling directories during session startup.
+        try:
+            event = json.load(sys.stdin)
+        except (ValueError, OSError):
+            return 0
+        if not isinstance(event, dict):
+            return 0
+        cwd = event.get("cwd") or os.getcwd()
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+            return 0
+        current = Path(cwd).resolve()
+        for candidate in (current, *current.parents):
+            if (candidate / ".webnovel" / "state.json").is_file():
+                workspace_root = str(candidate)
+                break
+            if (candidate / ".git").exists():
+                return 0
+        else:
+            return 0
     webnovel = plugin_root / "scripts" / "webnovel.py"
     if not webnovel.is_file():
         return 0
@@ -56,6 +80,8 @@ def main() -> int:
     except Exception:
         return 0
 
+    if codex and proc.returncode:
+        return 0
     output = _clip(proc.stdout or proc.stderr or "")
     if output:
         print(output)

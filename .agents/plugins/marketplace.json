@@ -1,0 +1,17 @@
+{
+  "name": "webnovel-v6",
+  "plugins": [
+    {
+      "name": "webnovel-writer",
+      "source": {
+        "source": "local",
+        "path": "./webnovel-writer"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

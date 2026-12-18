@@ -2,7 +2,9 @@
 
 **使用 DeepSeek Harness 写作工作台（v8）？[🌐 产品主页](https://lingfengqaq.github.io/webnovel-writer/) · [📖 新手教程](https://lingfengqaq.github.io/webnovel-writer/docs/beginner.html) · [安装指南](https://lingfengqaq.github.io/webnovel-writer/docs/install.html)**
 
-本分支保留 Claude Code 版（v6），安装方式与 v8 不同。
+本分支支持 Claude Code 和 Codex（v6），与 v8 的安装方式和书仓格式不同。
+
+**Codex / Orca 用户**　请先看 [Codex 安装与使用](docs/codex.md)。可直接复用 v6 书仓、八个创作技能、Python 引擎和只读 Dashboard。
 
 [![License](https://img.shields.io/badge/License-GPL%20v3-blue.svg)](LICENSE)
 [![Version](https://img.shields.io/badge/version-6.2.1-brightgreen.svg)](.claude-plugin/marketplace.json)
