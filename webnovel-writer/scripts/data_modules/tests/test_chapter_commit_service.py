@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import json
 import sys
 from pathlib import Path
 
@@ -417,3 +418,19 @@ def test_apply_projections_writes_events_and_amend_proposals(tmp_path):
     assert row["field"] == "world_rule"
     assert row["override_value"] == "短时失控突破"
     assert row["status"] == "pending"
+
+
+def test_wrong_chapter_review_blocks_gate_and_direct_submission(tmp_path):
+    from data_modules.write_gates.precommit import run_precommit_gate
+
+    results = tmp_path / ".webnovel/tmp"
+    results.mkdir(parents=True)
+    review = {"chapter": 2, "blocking_count": 0}
+    (results / "review_results.json").write_text(json.dumps(review), encoding="utf-8")
+    report = run_precommit_gate(tmp_path, 1)
+    assert any(error["code"] == "review_chapter_mismatch" for error in report["errors"])
+    with pytest.raises(ValueError, match="review_result.chapter"):
+        ChapterCommitService(tmp_path).build_commit(
+            chapter=1, review_result=review, fulfillment_result={},
+            disambiguation_result={}, extraction_result={},
+        )

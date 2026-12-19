@@ -29,6 +29,8 @@ class VectorProjectionWriter:
 
         try:
             stored = self._store_chunks(chunks)
+            if stored is None:
+                return {"applied": False, "writer": "vector", "reason": "bm25_only", "indexed": len(chunks)}
             if stored <= 0:
                 return {
                     "applied": False,
@@ -36,6 +38,8 @@ class VectorProjectionWriter:
                     "stored": stored,
                     "reason": "error:store_failed",
                 }
+            if stored < len(chunks):
+                return {"applied": False, "writer": "vector", "stored": stored, "reason": "error:partial_store"}
             return {"applied": True, "writer": "vector", "stored": stored}
         except Exception as exc:
             logger.warning("vector_projection_failed: %s", exc)
@@ -233,14 +237,23 @@ class VectorProjectionWriter:
             raise result["error"]
         return int(result.get("value") or 0)
 
-    def _store_chunks(self, chunks: List[Dict[str, Any]]) -> int:
+    def _store_chunks(self, chunks: List[Dict[str, Any]]) -> int | None:
+        """None denotes a committed keyword-only write, zero denotes failure."""
         from .config import DataModulesConfig
         from .rag_adapter import RAGAdapter
 
         config = DataModulesConfig.from_project_root(self.project_root)
         adapter = RAGAdapter(config)
+
+        async def store_and_close() -> int:
+            try:
+                return await adapter.store_chunks(chunks)
+            finally:
+                await adapter.api_client.close()
+
         try:
-            return self._run_store_coro(adapter.store_chunks(chunks))
+            stored = self._run_store_coro(store_and_close())
+            return None if config.bm25_only else stored
         except Exception as exc:
             logger.warning("vector_store_failed: %s", exc)
             return 0

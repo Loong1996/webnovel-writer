@@ -51,6 +51,7 @@ import json
 import os
 import sys
 import shutil
+import time
 from pathlib import Path
 
 from runtime_compat import enable_windows_utf8_stdio
@@ -123,6 +124,9 @@ __pycache__/
 # Don't ignore .webnovel (we need to track state.json)
 # But ignore cache files
 .webnovel/context_cache.json
+.webnovel/run_ledger.json
+.webnovel/*.lock
+.webnovel/*.bak
 
 # Env files
 .env
@@ -198,7 +202,7 @@ __pycache__/
             backup_path.mkdir(parents=True, exist_ok=True)
             copied = []
 
-            for folder_name in ("正文", "大纲", "设定集"):
+            for folder_name in ("正文", "大纲", "设定集", ".story-system"):
                 source_dir = self.project_root / folder_name
                 if source_dir.exists():
                     shutil.copytree(source_dir, backup_path / folder_name)
@@ -242,6 +246,17 @@ __pycache__/
         if not self.git_available:
             return self._local_backup(chapter_num)
 
+        tag_name = f"ch{chapter_num:04d}"
+        exists, _, _ = self._run_git_command(["rev-parse", "--verify", f"refs/tags/{tag_name}"], check=False)
+        if exists:
+            from data_modules.run_ledger import backup_evidence
+            source, _ = backup_evidence(self.project_root, chapter_num)
+            if source:
+                print(f"✅ 已核对备份 {source}")
+                return True
+            print(f"❌ {tag_name} 已存在且无法核对，已保留原标签。请检查修订版本。")
+            return False
+
         # Step 1: git add .
         success, stdout, stderr = self._run_git_command(["add", "."], check=False)
         if not success:
@@ -267,7 +282,6 @@ __pycache__/
 
         if not success and "nothing to commit" in commit_output.lower():
             print("⚠️  本章无变更，跳过提交")
-            return True
         elif not success:
             print(f"❌ 备份失败：git commit 失败")
             if commit_output:
@@ -275,17 +289,14 @@ __pycache__/
             print("💡 请先运行: git config user.name \"你的名字\" && git config user.email \"you@example.com\"")
             return False
 
-        print(f"✅ Git 提交完成: {commit_message}")
+        if success:
+            print(f"✅ Git 提交完成: {commit_message}")
 
         # Step 3: git tag
-        tag_name = f"ch{chapter_num:04d}"
-
-        # 删除旧 tag（如果存在）
-        self._run_git_command(["tag", "-d", tag_name], check=False)
-
         success, stdout, stderr = self._run_git_command(["tag", tag_name], check=False)
         if not success:
-            print(f"⚠️  创建 tag 失败（非致命）: {self._format_git_output(stdout, stderr)}")
+            print(f"❌ 创建 tag 失败: {self._format_git_output(stdout, stderr)}")
+            return False
         else:
             print(f"✅ Git tag 已创建: {tag_name}")
 
@@ -484,7 +495,21 @@ def main():
 
     # 执行操作
     if args.chapter:
-        manager.backup(args.chapter, args.chapter_title or "")
+        started = time.monotonic()
+        from data_modules.run_ledger import _commit_status, backup_evidence, record_write_step
+        root = Path(project_root)
+        accepted = _commit_status(root, args.chapter) == "accepted"
+        if accepted and backup_evidence(root, args.chapter)[1]:
+            sys.exit("正文与已入账版本不一致，保留原标签。")
+        if not manager.backup(args.chapter, args.chapter_title or ""):
+            sys.exit(1)
+        if accepted:
+            source, _ = backup_evidence(root, args.chapter)
+            if not source:
+                sys.exit("备份后未能核对正文和已接受事实。")
+            record_write_step(root, chapter=args.chapter, step="backup", status="completed",
+                              auto_handled=[f"核验通过 {source}"],
+                              duration_ms=round(1000 * (time.monotonic() - started)))
 
     elif args.rollback:
         manager.rollback(args.rollback)

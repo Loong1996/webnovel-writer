@@ -106,6 +106,14 @@ def _ensure_object_list(artifact_name: str, field_name: str, value: Any) -> Any:
     return value
 
 
+def review_matches_chapter(payload: dict[str, Any], chapter: int) -> bool:
+    """Legacy v6 reviews may lack the number. Never accept an explicit mismatch."""
+    if "chapter" not in payload:
+        return True
+    value = str(payload["chapter"]).strip()
+    return value.isascii() and value.isdecimal() and value.lstrip("0") == str(chapter)
+
+
 class ReviewResult(CommitArtifactModel):
     artifact_name: ClassVar[str] = "review_result"
     wrapper_key: ClassVar[str | None] = "review"

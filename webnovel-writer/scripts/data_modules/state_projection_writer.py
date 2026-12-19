@@ -9,8 +9,9 @@ from typing import Any
 
 import filelock
 
-from .commit_artifacts import entity_delta_metadata, extraction_dict, extraction_list, extraction_text
+from .commit_artifacts import entity_delta_metadata, extraction_dict, extraction_list, extraction_text, set_state_path
 from .story_contracts import read_json_if_exists
+from .loop_events import loop_key, loop_text, resolve_closures
 
 try:
     from chapter_paths import find_chapter_file
@@ -195,23 +196,7 @@ class StateProjectionWriter:
             result["old"] = result["old_value"]
         return result
 
-    @staticmethod
-    def _set_path(target: dict, path: str, value: Any) -> None:
-        """支持点号路径写入嵌套字典：'power.realm' → target['power']['realm']=value。"""
-        if not isinstance(target, dict) or not path:
-            return
-        if "." not in path:
-            target[path] = value
-            return
-        parts = path.split(".")
-        cursor = target
-        for part in parts[:-1]:
-            nxt = cursor.get(part)
-            if not isinstance(nxt, dict):
-                nxt = {}
-                cursor[part] = nxt
-            cursor = nxt
-        cursor[parts[-1]] = value
+    _set_path = staticmethod(set_state_path)
 
     def _collect_protagonist_ids(self, commit_payload: dict, state: dict) -> set[str]:
         """聚合本次 commit + state.json 中已知的主角实体 ID。
@@ -279,26 +264,33 @@ class StateProjectionWriter:
             rows = []
             plot_threads["foreshadowing"] = rows
 
+        existing = ((r.get("loop_id"), r.get("content"), self._safe_int(r.get("planted_chapter")))
+                    for r in rows if isinstance(r, dict) and r.get("loop_id"))
+        bindings = resolve_closures(self.project_root, chapter, loop_events, existing=existing)
         applied = 0
-        for event in loop_events:
+        # A same-chapter plant may follow its close in the extraction array.
+        for event in sorted(loop_events, key=lambda e: e["event_type"] == "open_loop_closed"):
             payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
-            content = str(
-                payload.get("content")
-                or payload.get("description")
-                or event.get("subject")
-                or ""
-            ).strip()
+            event_type = str(event.get("event_type") or "").strip()
+            source = loop_text(event)
+            planted = chapter
+            key = loop_key(event) if event_type == "open_loop_created" else str(payload.get("loop_id") or "").strip()
+            content = source
+            if key and event_type == "open_loop_closed":
+                content, planted, key = bindings[key]
             if not content:
                 continue
-            event_type = str(event.get("event_type") or "").strip()
             row = next(
                 (
                     r
                     for r in rows
                     if isinstance(r, dict) and str(r.get("content") or "").strip() == content
+                    and (not key or (r.get("loop_id", key) == key and r.get("planted_chapter", planted) == planted))
                 ),
                 None,
             )
+            if row is not None and key:
+                row.setdefault("loop_id", key)
             if event_type == "open_loop_created":
                 if row is not None:
                     row.setdefault("planted_chapter", chapter)
@@ -307,6 +299,7 @@ class StateProjectionWriter:
                     "content": content,
                     "status": "active",
                     "planted_chapter": chapter,
+                    **({"loop_id": key} if key else {}),
                 }
                 target = self._safe_int(
                     payload.get("target_chapter") or payload.get("due_chapter")
@@ -319,18 +312,28 @@ class StateProjectionWriter:
                 rows.append(new_row)
                 applied += 1
             else:
+                if key and source and source != content:
+                    # v6 wrote this exact unplanted answer-only row. Preserve
+                    # anything bearing additional user metadata.
+                    ghost = {"content": source, "status": "resolved", "resolved_chapter": chapter}
+                    if ghost in rows:
+                        rows.remove(ghost)
+                        applied += 1
+                details = {"resolution": payload.get("resolution") or source} if key else {}
                 if row is None:
                     rows.append(
                         {
                             "content": content,
                             "status": "resolved",
                             "resolved_chapter": chapter,
+                            **({"loop_id": key, "planted_chapter": planted, **details} if key else {}),
                         }
                     )
                     applied += 1
                 elif str(row.get("status") or "") != "resolved":
                     row["status"] = "resolved"
                     row["resolved_chapter"] = chapter
+                    row.update(details)
                     applied += 1
         return applied
 

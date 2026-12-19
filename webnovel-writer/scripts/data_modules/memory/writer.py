@@ -10,6 +10,7 @@ from dataclasses import asdict
 from typing import Any, Dict, List
 
 from ..commit_artifacts import extraction_list
+from ..loop_events import loop_key, loop_text, resolve_closures
 from ..config import DataModulesConfig, get_config
 from ..urgency_utils import coerce_urgency
 from .schema import MemoryItem
@@ -32,38 +33,15 @@ class MemoryWriter:
         stats["items_updated"] += int(result.get("updated", 0))
         stats["items_outdated"] += int(result.get("outdated", 0))
 
-    @staticmethod
-    def _coerce_loop_content(payload: Dict[str, Any], event: Dict[str, Any]) -> str:
-        """从 open_loop 事件 payload 多个候选字段里取出有意义的悬念内容。
-
-        优先级：content（旧 schema）→ unanswered_question（信息悬疑）
-        → loop_type + description（结构化）→ description → subject 兜底。
-        若兜底到 subject（通常是角色 ID），加上 loop_type 前缀避免变成纯 ID。
-        """
-        for key in ("content", "unanswered_question"):
-            value = str(payload.get(key) or "").strip()
-            if value:
-                return value
-
-        description = str(payload.get("description") or "").strip()
-        loop_type = str(payload.get("loop_type") or "").strip()
-
-        if description and loop_type:
-            return f"{loop_type}：{description}"
-        if description:
-            return description
-        if loop_type:
-            return loop_type
-
-        subject = str(event.get("subject") or "").strip()
-        return subject
-
-    def _retire_open_loop(self, content: str, chapter: int, stats: Dict[str, Any]) -> None:
+    def _retire_open_loop(self, content: str, chapter: int, stats: Dict[str, Any], binding=None) -> None:
         """同 subject 的活跃伏笔改为 outdated，并在 payload 记下 resolved 与回收章。
 
         顶层 status 不能写 resolved：VALID_STATUSES 不含它，normalized() 会打回 active。
         """
         for row in self.store.query(category="open_loop", subject=content, status="active"):
+            if row.source_chapter > chapter or (binding and (row.source_chapter != binding[1]
+                    or row.payload.get("loop_id", binding[2]) != binding[2])):
+                continue
             closed = MemoryItem(
                 **{
                     **asdict(row),
@@ -72,19 +50,25 @@ class MemoryWriter:
                         **(row.payload or {}),
                         "status": "resolved",
                         "resolved_chapter": int(chapter),
+                        **({"loop_id": binding[2]} if binding and binding[2] else {}),
                     },
                     "updated_at": "",
                 }
             )
             self._upsert(closed, stats)
 
-    def _planting_already_closed(self, content: str, chapter: int) -> bool:
-        """重放埋设章时，不要把已经关闭的同一条目重新写成 active。"""
+    def _planting_id(self, content: str, chapter: int, key: str) -> str | None:
+        """Reuse legacy IDs. Keep distinct events with the same question separate."""
         item_id = self._item_id("open_loop", content, "status", chapter)
         for item in self.store.query(category="open_loop", subject=content, status=None):
-            if item.id == item_id and item.status == "outdated":
-                return True
-        return False
+            if item.source_chapter != chapter:
+                continue
+            stored = item.payload.get("loop_id")
+            if not key or not stored or stored == key:
+                return None if item.status == "outdated" else item.id
+            if item.id == item_id:
+                item_id = self._item_id("open_loop", content, "status:" + key, chapter)
+        return item_id
 
     def update_from_chapter_result(self, chapter: int, result: Dict[str, Any]) -> Dict[str, Any]:
         stats: Dict[str, Any] = {
@@ -255,7 +239,7 @@ class MemoryWriter:
             self._upsert(item, stats)
 
         open_loops = memory_facts.get("open_loops") or []
-        pending_closes: List[str] = []
+        pending_closes = []
         for row in open_loops:
             if not isinstance(row, dict):
                 continue
@@ -263,12 +247,13 @@ class MemoryWriter:
             if not content:
                 continue
             if row.get("close"):
-                pending_closes.append(content)
+                pending_closes.append((content, row.get("binding")))
                 continue
-            if self._planting_already_closed(content, chapter):
+            item_id = self._planting_id(content, chapter, row.get("loop_id", ""))
+            if item_id is None:
                 continue
             item = MemoryItem(
-                id=self._item_id("open_loop", content, "status", chapter),
+                id=item_id,
                 layer="semantic",
                 category="open_loop",
                 subject=content,
@@ -279,13 +264,14 @@ class MemoryWriter:
                     "planted_chapter": row.get("planted_chapter"),
                     "expected_payoff": row.get("expected_payoff"),
                     "status": row.get("status"),
+                    **({"loop_id": row["loop_id"]} if row.get("loop_id") else {}),
                 },
                 source_chapter=int(chapter),
                 evidence=[f"memory_facts:open_loop:{chapter}"],
             )
             self._upsert(item, stats)
-        for content in pending_closes:
-            self._retire_open_loop(content, chapter, stats)
+        for content, binding in pending_closes:
+            self._retire_open_loop(content, chapter, stats, binding)
 
         reader_promises = memory_facts.get("reader_promises") or []
         for row in reader_promises:
@@ -311,6 +297,9 @@ class MemoryWriter:
         chapter = int((commit_payload.get("meta") or {}).get("chapter") or 0)
         entity_deltas = list(extraction_list(commit_payload, "entity_deltas"))
         accepted_events = list(extraction_list(commit_payload, "accepted_events"))
+        existing = ((r.payload.get("loop_id"), r.subject, r.source_chapter)
+                    for r in self.store.query(category="open_loop", status=None) if r.payload.get("loop_id"))
+        bindings = resolve_closures(self.config.project_root, chapter, accepted_events, existing=existing)
 
         memory_facts: Dict[str, Any] = {
             "timeline_events": [],
@@ -333,25 +322,32 @@ class MemoryWriter:
                     or ""
                 ).strip()
                 if rule_text:
+                    domain = payload.get("domain") or payload.get("rule_category") or event.get("subject") or "global"
+                    field = str(payload.get("field") or "").strip()
+                    if not field:
+                        # v6 used a single event-type key for every rule in a domain.
+                        # Reuse a matching legacy record, but never collapse unrelated rules.
+                        legacy = self.store.query(category="world_rule", subject=domain)
+                        if any(item.field == event_type and item.value == rule_text for item in legacy):
+                            field = event_type
+                        else:
+                            digest = hashlib.sha256(rule_text.encode("utf-8")).hexdigest()[:16]
+                            field = f"{event_type}:{digest}"
                     memory_facts["world_rules"].append(
                         {
                             "rule": rule_text,
                             "scope": payload.get("scope") or "global",
-                            "domain": (
-                                payload.get("domain")
-                                or payload.get("rule_category")
-                                or event.get("subject")
-                                or "global"
-                            ),
-                            "field": payload.get("field") or event_type,
+                            "domain": domain,
+                            "field": field,
                         }
                     )
             elif event_type == "open_loop_created":
-                content = self._coerce_loop_content(payload, event)
+                content = loop_text(event)
                 if content:
                     memory_facts["open_loops"].append(
                         {
                             "content": content,
+                            "loop_id": loop_key(event),
                             "status": payload.get("status") or "active",
                             "urgency": coerce_urgency(payload.get("urgency")),
                             "planted_chapter": (
@@ -364,9 +360,10 @@ class MemoryWriter:
                         }
                     )
             elif event_type == "open_loop_closed":
-                content = self._coerce_loop_content(payload, event)
+                binding = bindings.get(str(payload.get("loop_id") or "").strip())
+                content = binding[0] if binding else loop_text(event)
                 if content:
-                    memory_facts["open_loops"].append({"content": content, "close": True})
+                    memory_facts["open_loops"].append({"content": content, "close": True, "binding": binding})
             elif event_type in {"promise_created", "promise_paid_off"}:
                 content = str(
                     payload.get("content")

@@ -10,6 +10,7 @@ except ImportError:  # pragma: no cover
     from scripts.chapter_paths import find_chapter_file
 
 from ..artifact_validator import validate_commit_artifact_files
+from ..chapter_commit_schema import review_matches_chapter
 from ..project_phase import (
     COMMIT_ARTIFACT_FILES,
     PHASE_INIT_READY,
@@ -85,6 +86,25 @@ def run_precommit_gate(project_root: Path, chapter: int) -> dict:
         disambiguation_result=paths["disambiguation_result"],
         extraction_result=paths["extraction_result"],
     )
+    review = artifact_report["payloads"].get("review_result", {})
+    from ..run_ledger import check_artifact_version
+    if artifact_report["ok"]:
+        try:
+            check_artifact_version(project_root, chapter, review, artifact_report["payloads"]["extraction_result"],
+                                   artifact_report["payloads"]["fulfillment_result"])
+        except ValueError as exc:
+            errors.append(issue("artifact_version", message=str(exc), impact="正文和审查、事实版本不一致。",
+                                repair="核对本章原始文件，保留历史提交。"))
+    if not review_matches_chapter(review, chapter):
+        errors.append(
+            issue(
+                "review_chapter_mismatch",
+                message=f"审稿结果与第 {chapter} 章不匹配",
+                path=str(paths["review_result"]),
+                impact="共享临时目录中的审稿文件可能属于其他章节。",
+                repair="重新核对当前章节的审稿结果，不能直接修改章号。",
+            )
+        )
     for item in artifact_report.get("errors") or []:
         errors.append(
             issue(

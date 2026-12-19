@@ -68,13 +68,16 @@ class SearchResult:
 class RAGAdapter:
     """RAG 检索适配器"""
 
-    def __init__(self, config=None):
+    def __init__(self, config=None, *, read_only: bool = False):
         self.config = config or get_config()
         self.api_client = get_client(config)
-        self.index_manager = IndexManager(self.config)
+        self.read_only = read_only
+        self.index_manager = None if read_only else IndexManager(self.config)
         self.query_router = QueryRouter()
         self._degraded_mode_reason: Optional[str] = None
-        self._init_db()
+        self.hybrid_stats = {}
+        if not read_only:
+            self._init_db()
 
     @property
     def degraded_mode_reason(self) -> Optional[str]:
@@ -246,7 +249,10 @@ class RAGAdapter:
     @contextmanager
     def _get_conn(self):
         """获取数据库连接（确保关闭，避免 Windows 下文件句柄泄漏）"""
-        conn = sqlite3.connect(str(self.config.vector_db))
+        if self.read_only:
+            conn = sqlite3.connect(self.config.vector_db.resolve().as_uri() + "?mode=ro", uri=True)
+        else:
+            conn = sqlite3.connect(str(self.config.vector_db))
         try:
             yield conn
         finally:
@@ -255,7 +261,7 @@ class RAGAdapter:
     def _get_vectors_count(self) -> int:
         with self._get_conn() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM vectors")
+            cursor.execute("SELECT COUNT(embedding) FROM vectors")
             row = cursor.fetchone()
             return int(row[0] or 0) if row else 0
 
@@ -401,34 +407,18 @@ class RAGAdapter:
         contents = [c.get("content", "") for c in chunks]
 
         # 调用 API 获取嵌入向量（可能包含 None 表示失败）
-        embeddings = await self.api_client.embed_batch(contents)
+        embeddings = [] if self.config.bm25_only else await self.api_client.embed_batch(contents)
 
-        if not embeddings:
-            return 0
-
-        # 存储到数据库（跳过嵌入失败的 chunk）
+        # The vectors table is also BM25's document store. Missing embeddings
+        # must not orphan postings or associate changed text with stale vectors.
+        embeddings = embeddings or []
         stored = 0
         skipped = 0
-        errors = []
         with self._get_conn() as conn:
             cursor = conn.cursor()
 
-            for chunk, embedding in zip(chunks, embeddings):
-                if embedding is None:
-                    # 嵌入失败，跳过该 chunk（仅存储 BM25 索引供关键词检索）
-                    skipped += 1
-                    chunk_id = chunk.get("chunk_id")
-                    if not chunk_id:
-                        if chunk.get("chunk_type") == "summary":
-                            chunk_id = f"ch{int(chunk['chapter']):04d}_summary"
-                        else:
-                            chunk_id = f"ch{int(chunk['chapter']):04d}_s{int(chunk['scene_index'])}"
-                    try:
-                        self._update_bm25_index(cursor, chunk_id, chunk.get("content", ""))
-                    except Exception as e:
-                        errors.append(f"BM25 index failed for {chunk_id}: {e}")
-                    continue
-
+            for index, chunk in enumerate(chunks):
+                embedding = embeddings[index] if index < len(embeddings) else None
                 chunk_type = chunk.get("chunk_type") or "scene"
                 chunk_id = chunk.get("chunk_id")
                 if not chunk_id:
@@ -437,13 +427,24 @@ class RAGAdapter:
                     else:
                         chunk_id = f"ch{int(chunk['chapter']):04d}_s{int(chunk['scene_index'])}"
 
-                # 将向量序列化为 bytes
-                embedding_bytes = self._serialize_embedding(embedding)
+                if embedding:
+                    embedding_bytes = self._serialize_embedding(embedding)
+                    stored += 1
+                else:
+                    embedding_bytes = None
+                    skipped += 1
 
                 cursor.execute("""
-                    INSERT OR REPLACE INTO vectors
+                    INSERT INTO vectors
                     (chunk_id, chapter, scene_index, content, embedding, parent_chunk_id, chunk_type, source_file)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(chunk_id) DO UPDATE SET
+                        chapter = excluded.chapter, scene_index = excluded.scene_index,
+                        content = excluded.content, parent_chunk_id = excluded.parent_chunk_id,
+                        chunk_type = excluded.chunk_type, source_file = excluded.source_file,
+                        embedding = CASE
+                            WHEN excluded.embedding IS NULL AND vectors.content = excluded.content
+                            THEN vectors.embedding ELSE excluded.embedding END
                 """, (
                     chunk_id,
                     chunk["chapter"],
@@ -454,33 +455,12 @@ class RAGAdapter:
                     chunk_type,
                     chunk.get("source_file"),
                 ))
+                self._update_bm25_index(cursor, chunk_id, chunk.get("content", ""))
 
-                # 同时更新 BM25 索引
-                try:
-                    self._update_bm25_index(cursor, chunk_id, chunk.get("content", ""))
-                except Exception as e:
-                    errors.append(f"BM25 index failed for {chunk_id}: {e}")
+            conn.commit()
 
-                stored += 1
-
-            try:
-                conn.commit()
-            except Exception as e:
-                logger.error("SQLite commit failed: %s", e)
-                errors.append(f"SQLite commit failed: {e}")
-
-        # 输出警告日志
-        if skipped > 0:
-            logger.warning(
-                "Vector embedding: %s stored, %s skipped (embedding failed)",
-                stored,
-                skipped,
-            )
-        if errors:
-
-            for err in errors[:5]:  # 最多显示5条
-                logger.warning("%s", err)
-
+        if skipped and not self.config.bm25_only:
+            logger.warning("Vector embedding: %s stored, %s keyword-only updates", stored, skipped)
         return stored
 
     def _serialize_embedding(self, embedding: List[float]) -> bytes:
@@ -502,6 +482,8 @@ class RAGAdapter:
         latency_ms: int,
         chapter: int | None = None,
     ) -> None:
+        if self.read_only:
+            return
         try:
             hit_sources = Counter([r.chunk_type or "unknown" for r in results])
             self.index_manager.log_rag_query(
@@ -682,7 +664,11 @@ class RAGAdapter:
             cursor = conn.cursor()
 
             # 获取文档总数和平均长度
-            cursor.execute("SELECT COUNT(*), AVG(doc_length) FROM doc_stats")
+            if chapter is None:
+                cursor.execute("SELECT COUNT(*), AVG(doc_length) FROM doc_stats")
+            else:
+                cursor.execute("SELECT COUNT(*), AVG(doc_length) FROM doc_stats JOIN vectors USING(chunk_id) "
+                               "WHERE chapter BETWEEN 1 AND ?", (chapter,))
             row = cursor.fetchone()
             total_docs = row[0] or 1
             avg_doc_length = row[1] or 1
@@ -696,8 +682,9 @@ class RAGAdapter:
                     SELECT b.chunk_id, b.tf, d.doc_length
                     FROM bm25_index b
                     JOIN doc_stats d ON b.chunk_id = d.chunk_id
-                    WHERE b.term = ?
-                """, (term,))
+                    JOIN vectors v ON b.chunk_id = v.chunk_id
+                    WHERE b.term = ? AND (? IS NULL OR v.chapter BETWEEN 1 AND ?)
+                """, (term, chapter, chapter))
 
                 docs_with_term = cursor.fetchall()
                 df = len(docs_with_term)
@@ -1177,6 +1164,11 @@ class RAGAdapter:
         rerank_top_n = rerank_top_n or self.config.rerank_top_n
         start_time = time.perf_counter()
 
+        self.hybrid_stats = {"vector_hits": 0, "bm25_hits": 0, "reranked": False}
+        if self.config.bm25_only:
+            return self.bm25_search(query, top_k=rerank_top_n, chunk_type=chunk_type,
+                                    chapter=chapter, log_query=log_query)
+
         # 小规模：全表向量扫描（召回更稳）；大规模：预筛选避免 O(n) 扫描拖慢
         vectors_count = await asyncio.to_thread(self._get_vectors_count)
         use_full_scan = vectors_count <= int(self.config.vector_full_scan_max_vectors)
@@ -1221,7 +1213,8 @@ class RAGAdapter:
 
             if not query_embeddings:
                 self._update_degraded_mode()
-                return []
+                self.hybrid_stats["bm25_hits"] = len(bm25_candidates_results)
+                return list(bm25_candidates_results)[:min(bm25_top_k, rerank_top_n)]
             self._degraded_mode_reason = None
             query_embedding = query_embeddings[0]
 
@@ -1243,6 +1236,10 @@ class RAGAdapter:
             # BM25 结果用于融合时只取 top_k
             bm25_results = list(bm25_candidates_results)[: int(bm25_top_k)]
 
+        if chapter is not None:
+            vector_results = [r for r in vector_results if 0 < r.chapter <= chapter]
+            bm25_results = [r for r in bm25_results if 0 < r.chapter <= chapter]
+        self.hybrid_stats.update(vector_hits=len(vector_results), bm25_hits=len(bm25_results))
         # RRF 融合
         rrf_scores = {}
         k = self.config.rrf_k
@@ -1277,6 +1274,7 @@ class RAGAdapter:
         # 调用 Rerank API
         documents = [c.content for c in candidates]
         rerank_results = await self.api_client.rerank(query, documents, top_n=rerank_top_n)
+        self.hybrid_stats["reranked"] = bool(rerank_results)
 
         if not rerank_results:
             # Rerank 失败，返回 RRF 结果
@@ -1370,7 +1368,7 @@ class RAGAdapter:
         with self._get_conn() as conn:
             cursor = conn.cursor()
 
-            cursor.execute("SELECT COUNT(*) FROM vectors")
+            cursor.execute("SELECT COUNT(embedding) FROM vectors")
             vectors = cursor.fetchone()[0]
 
             cursor.execute("SELECT COUNT(DISTINCT term) FROM bm25_index")
@@ -1439,6 +1437,18 @@ def main():
         config = DataModulesConfig.from_project_root(resolved_root)
 
     adapter = RAGAdapter(config)
+
+    def run_request(request):
+        async def run_and_close():
+            try:
+                return await request
+            finally:
+                close = getattr(getattr(adapter, "api_client", None), "close", None)
+                if close:
+                    await close()
+
+        return asyncio.run(run_and_close())
+
     tool_name = f"rag_adapter:{args.command or 'unknown'}"
 
     def _append_timing(success: bool, *, error_code: str | None = None, error_message: str | None = None, chapter: int | None = None):
@@ -1513,7 +1523,7 @@ def main():
                 }
             )
 
-        stored = asyncio.run(adapter.store_chunks(chunks))
+        stored = run_request(adapter.store_chunks(chunks))
         skipped = len(chunks) - stored
         result = {"stored": stored, "skipped": skipped, "total": len(chunks)}
         if skipped > 0:
@@ -1534,13 +1544,13 @@ def main():
                     center_entities = [x.strip() for x in re.split(r"[，,;；\s]+", raw) if x.strip()]
 
         if args.mode == "vector":
-            results = asyncio.run(adapter.vector_search(args.query, args.top_k, chunk_type=args.chunk_type))
+            results = run_request(adapter.vector_search(args.query, args.top_k, chunk_type=args.chunk_type))
         elif args.mode == "bm25":
             results = adapter.bm25_search(args.query, args.top_k, chunk_type=args.chunk_type)
         elif args.mode == "backtrack":
-            results = asyncio.run(adapter.search_with_backtrack(args.query, args.top_k))
+            results = run_request(adapter.search_with_backtrack(args.query, args.top_k))
         elif args.mode == "graph_hybrid":
-            results = asyncio.run(
+            results = run_request(
                 adapter.graph_hybrid_search(
                     args.query,
                     args.top_k,
@@ -1549,7 +1559,7 @@ def main():
                 )
             )
         elif args.mode == "auto":
-            results = asyncio.run(
+            results = run_request(
                 adapter.search(
                     args.query,
                     args.top_k,
@@ -1559,7 +1569,7 @@ def main():
                 )
             )
         else:
-            results = asyncio.run(adapter.hybrid_search(args.query, args.top_k, args.top_k, args.top_k, chunk_type=args.chunk_type))
+            results = run_request(adapter.hybrid_search(args.query, args.top_k, args.top_k, args.top_k, chunk_type=args.chunk_type))
 
         payload = [r.__dict__ for r in results]
         degraded_reason = adapter.degraded_mode_reason

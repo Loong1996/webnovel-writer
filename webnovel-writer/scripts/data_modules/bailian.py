@@ -55,6 +55,7 @@ def configure(config) -> None:
     if not profile["enabled"]:
         return
     apply_profile(config, profile.get("workspace_id", ""), profile.get("embedding", STANDARD))
+    config.bailian_active = True
 
 
 def apply_profile(config, workspace_id: str, embedding: str = STANDARD) -> None:

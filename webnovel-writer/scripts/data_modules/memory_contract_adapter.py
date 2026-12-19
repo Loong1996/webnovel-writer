@@ -121,6 +121,9 @@ class MemoryContractAdapter:
         )
 
     def _commit_chapter_mainline(self, chapter: int, result: dict) -> CommitResult:
+        from .run_ledger import _commit_status
+        if _commit_status(self.config.project_root, chapter) == "accepted":
+            raise ValueError("不能覆盖已接受的章节，请使用独立修订仓。")
         service = ChapterCommitService(self.config.project_root)
         payload = service.build_commit(
             chapter=chapter,
@@ -156,7 +159,7 @@ class MemoryContractAdapter:
         }
         return any(key in result for key in mainline_keys)
 
-    def load_context(self, chapter: int, budget_tokens: int = 4000) -> ContextPack:
+    def load_context(self, chapter: int, budget_tokens: int = 4000, *, retrieve: bool = True) -> ContextPack:
         sections: Dict[str, Any] = {}
         runtime_sources = load_runtime_sources(self.config.project_root, chapter)
 
@@ -268,6 +271,11 @@ class MemoryContractAdapter:
         except Exception as e:
             logger.warning("load_context: style_contract failed: %s", e)
 
+        if retrieve and self.config.context_rag_assist_enabled:
+            from .prewrite_retrieval import history
+            evidence = history(self.config, chapter)
+            if evidence:
+                sections["history_retrieval"] = evidence
         return ContextPack(
             chapter=chapter,
             sections=sections,
@@ -397,9 +405,10 @@ class MemoryContractAdapter:
         try:
             store = self._memory_store()
             items = store.query(category="open_loop", status=status)
+            items = sorted(items, key=lambda item: -coerce_urgency(item.payload.get("urgency")))
             return [
                 OpenLoop(
-                    id=item.id,
+                    id=item.payload.get("loop_id") or item.id,
                     content=item.value,
                     status=item.status,
                     planted_chapter=item.source_chapter,

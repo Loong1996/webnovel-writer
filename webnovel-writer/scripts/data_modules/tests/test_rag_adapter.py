@@ -100,6 +100,41 @@ async def test_store_chunks_with_embedding_failure(tmp_path, monkeypatch):
     ]
     stored = await adapter.store_chunks(chunks)
     assert stored == 1
+    assert adapter.get_stats()["vectors"] == 1
+    assert adapter.bm25_search("短")[0].content == "短内容"
+    assert [r.scene_index for r in await adapter.vector_search("短")] == [2]
+
+
+@pytest.mark.asyncio
+async def test_keyword_fallback_replaces_stale_vectors_and_survives_retry(temp_project):
+    adapter = RAGAdapter(temp_project)
+    doc = {"chapter": 3, "scene_index": 1, "content": "石桥"}
+    assert await adapter.store_chunks([doc]) == 1
+    adapter.api_client = StubClientWithFailures()
+    assert await adapter.store_chunks([doc]) == 0
+    assert adapter.get_stats()["vectors"] == 1  # unchanged text keeps a valid vector
+    doc["content"] = "船票"
+    assert await adapter.store_chunks([doc]) == 0
+    assert not adapter.bm25_search("石桥")
+    assert not adapter.bm25_search("船票", chapter=2)
+    assert adapter.bm25_search("船票", chapter=3)[0].content == "船票"
+    assert not await adapter.vector_search("船票")
+    assert adapter.get_stats()["vectors"] == 0
+    adapter.api_client = StubClient()
+    assert await adapter.store_chunks([doc]) == 1
+    assert len(adapter.bm25_search("船票")) == 1
+    assert len(await adapter.vector_search("船票")) == 1
+
+
+@pytest.mark.asyncio
+async def test_hybrid_prefilter_retains_keyword_matches_on_auth_failure(temp_project):
+    temp_project.vector_full_scan_max_vectors = 0
+    adapter = RAGAdapter(temp_project)
+    await adapter.store_chunks([{"chapter": 1, "scene_index": 1, "content": "青湾渡"}])
+    adapter.api_client = StubClientAuthFailure()
+    found = await adapter.hybrid_search("青湾", chapter=1)
+    assert found[0].content == "青湾渡"
+    assert adapter.degraded_mode_reason == "embedding_auth_failed"
 
 
 @pytest.mark.asyncio

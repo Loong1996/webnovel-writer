@@ -169,3 +169,26 @@ def test_write_resume_reruns_commit_after_rejected_commit(tmp_path: Path) -> Non
     assert actions["projection"] == "run"
     assert plan["resume_from"] == "commit"
     assert any(item["code"] == "chapter_commit_rejected" for item in plan["needs_user_confirmation"])
+
+
+def test_untracked_draft_needs_confirmation_and_changed_review_is_not_reused(tmp_path, monkeypatch):
+    _make_project(tmp_path)
+    chapter = tmp_path / "正文" / "第0001章.md"
+    chapter.write_text("作者手写稿", encoding="utf-8")
+    plan = build_write_resume_plan(tmp_path, chapter=1)
+    assert any(item["code"] == "untracked_draft" for item in plan["needs_user_confirmation"])
+
+    monkeypatch.chdir(tmp_path.parent)
+    inputs = {"chapter_file": chapter.relative_to(tmp_path)}
+    record_write_step(tmp_path, chapter=1, step="draft", status="completed", outputs=inputs)
+    review = tmp_path / ".webnovel/tmp/review_results.json"
+    _write_json(review, {"chapter": 1, "blocking_count": 0})
+    record_write_step(tmp_path, chapter=1, step="review", status="completed",
+                      inputs=inputs, outputs={"review_result": review})
+    assert build_write_resume_plan(tmp_path, chapter=1)["resume_from"] == "data"
+    _write_json(review, {"chapter": 2, "blocking_count": 0})
+    assert build_write_resume_plan(tmp_path, chapter=1)["resume_from"] == "review"
+    record_write_step(tmp_path, chapter=1, step="review", status="completed",
+                      inputs=inputs, outputs={"review_result": review})
+    assert build_write_resume_plan(tmp_path, chapter=1)["resume_from"] == "review"
+    assert chapter.read_text(encoding="utf-8") == "作者手写稿"

@@ -31,6 +31,7 @@ def _plot_structure(chapter_contract: dict[str, Any], review_contract: dict[str,
         "mandatory_nodes": list(
             directive.get("must_cover_nodes")
             or directive.get("mandatory_nodes")
+            or review_contract.get("must_check")
             or review_contract.get("must_cover_nodes")
             or review_contract.get("mandatory_nodes")
             or []
@@ -61,6 +62,14 @@ def run_prewrite_gate(project_root: Path, chapter: int) -> dict[str, Any]:
         )
 
     runtime = load_runtime_sources(project_root, chapter)
+    from ..book_health import inspect_contracts
+    try:
+        problems = inspect_contracts(project_root, chapter)
+    except (ValueError, OSError, TypeError, AttributeError) as exc:
+        problems = [("invalid", str(exc))]
+    for key, message in problems:
+        errors.append(issue(f"book.{key}", message=message, impact="章纲或题材约束过期。",
+                            repair="先核对创作方向并用 story-system 刷新本章合同。"))
     contracts = runtime.contracts
     story_contract = {
         "master_setting": contracts.get("master") or {},

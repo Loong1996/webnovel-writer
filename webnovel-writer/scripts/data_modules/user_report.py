@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
+from contextlib import closing
 import sys
 from pathlib import Path
 from typing import Any
@@ -338,6 +340,25 @@ def _review_metrics_path(project_root: Path) -> Path:
     return project_root / ".webnovel" / "tmp" / "review_metrics.json"
 
 
+def _chapter_metrics(root: Path, chapter: int) -> tuple[dict, Path]:
+    path = _review_metrics_path(root)
+    metrics, _ = _read_json(path)
+    if (str(metrics.get("start_chapter", metrics.get("chapter"))) == str(chapter)
+            and str(metrics.get("end_chapter", chapter)) == str(chapter)):
+        return metrics, path
+    db = root / ".webnovel/index.db"
+    if db.is_file():
+        try:
+            with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                row = conn.execute("SELECT report_file FROM review_metrics WHERE start_chapter=? AND end_chapter=?",
+                                   (chapter, chapter)).fetchone()
+                if row:
+                    return {"report_file": row[0]}, db
+        except sqlite3.Error:
+            pass
+    return {}, path
+
+
 def _review_report_path_from_metrics(project_root: Path, metrics: dict[str, Any]) -> Path | None:
     report_file = str(metrics.get("report_file") or "").strip()
     if not report_file:
@@ -345,22 +366,22 @@ def _review_report_path_from_metrics(project_root: Path, metrics: dict[str, Any]
     path = Path(report_file)
     if not path.is_absolute():
         path = project_root / path
-    return path
+    return path if path.resolve().is_relative_to(project_root.resolve()) else None
 
 
 def _find_review_report(project_root: Path, chapter: int) -> Path | None:
-    metrics, _ = _read_json(_review_metrics_path(project_root))
+    metrics, _ = _chapter_metrics(project_root, chapter)
     path = _review_report_path_from_metrics(project_root, metrics)
     if path and path.is_file():
         return path
     reports_dir = project_root / "审查报告"
     if not reports_dir.is_dir():
         return None
-    patterns = (f"*第{chapter}章*.md", f"*第{chapter:02d}章*.md", f"*第{chapter:03d}章*.md")
+    patterns = (f"*第{chapter}章*.md", f"*第{chapter:02d}章*.md", f"*第{chapter:03d}章*.md", f"*第{chapter:04d}章*.md")
     for pattern in patterns:
         matches = sorted(reports_dir.rglob(pattern))
         for item in matches:
-            if item.is_file():
+            if item.is_file() and item.resolve().is_relative_to(project_root.resolve()):
                 return item
     return None
 
@@ -448,13 +469,9 @@ def _add_projection_issues(
 
 
 def _backup_evidence(project_root: Path, chapter: int) -> tuple[bool, str]:
-    backup_dir = project_root / ".webnovel" / "backups"
-    if backup_dir.is_dir():
-        patterns = (f"ch{chapter:04d}*", f"*{chapter:04d}*", f"*第{chapter}章*")
-        for pattern in patterns:
-            if any(backup_dir.glob(pattern)):
-                return True, _rel(project_root, backup_dir)
-    return False, _rel(project_root, backup_dir)
+    from data_modules.run_ledger import backup_evidence
+    source, _ = backup_evidence(project_root, chapter)
+    return bool(source), source or ".webnovel/backups"
 
 
 def _status_from_issues(report: dict[str, Any], *, core_file_count: int = 0) -> str:
@@ -596,7 +613,7 @@ def build_write_report(project_root: Path, *, chapter: int, volume: int | None =
             "needs_confirmation",
             code="backup_unconfirmed",
             title="备份状态未确认",
-            reason="没有在 `.webnovel/backups` 找到本章备份证据。",
+            reason="Git 章节标签和本地快照均未确认当前正文与本章事实。",
             impact="本章事实已生成，但回滚保障需要再确认。",
             next_action="运行备份命令或重新执行写章收尾步骤。",
             command=f"/webnovel-write {chapter}",
@@ -636,6 +653,11 @@ def build_review_report(project_root: Path, *, chapter: int, volume: int | None 
     report = _new_report(project_root, stage="review", chapter=chapter, volume=volume)
     core_files = 0
     review_result, review_path, review_error = _load_review_result(project_root)
+    if review_error or str(review_result.get("chapter")) != str(chapter):
+        review_path = _commit_path(project_root, chapter)
+        commit, _ = _read_json(review_path)
+        review_result = commit.get("review_result") or {}
+        review_error = not review_result or str(review_result.get("chapter", chapter)) != str(chapter)
     if review_error:
         _add_file(report, label="审查结果", path=_rel(project_root, review_path), status="missing", note="未找到 review_results.json")
         _add_classified_issue(
@@ -665,9 +687,8 @@ def build_review_report(project_root: Path, *, chapter: int, volume: int | None 
                 path=_rel(project_root, review_path),
             )
 
-    metrics_path = _review_metrics_path(project_root)
-    metrics, metrics_error = _read_json(metrics_path)
-    if metrics_error:
+    metrics, metrics_path = _chapter_metrics(project_root, chapter)
+    if not metrics:
         _add_file(report, label="审查指标", path=_rel(project_root, metrics_path), status="missing", note="未找到 review_metrics.json")
         _add_manual_issue(
             report,

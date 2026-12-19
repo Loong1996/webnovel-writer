@@ -124,6 +124,8 @@ class EmbeddingAPIClient:
         if not texts:
             return []
 
+        if self.config.bm25_only:
+            return None
         limit = bailian.embed_limit(self.config)
         if limit:
             return await bailian.embed(self, texts, limit)
@@ -407,6 +409,8 @@ class RerankAPIClient:
         """调用 Rerank 服务（带重试机制）"""
         if not documents:
             return []
+        if self.config.bm25_only:
+            return None
         if bailian.is_qwen_rerank(self.config):
             return await bailian.rerank(self, query, documents, top_n)
 

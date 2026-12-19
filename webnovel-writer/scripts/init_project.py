@@ -663,6 +663,7 @@ __pycache__/
 # Don't ignore .webnovel (we need to track state.json)
 # But ignore cache files
 .webnovel/context_cache.json
+.webnovel/run_ledger.json
 .webnovel/*.lock
 .webnovel/*.bak
 """,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,17 +23,19 @@ except ImportError:  # pragma: no cover
 
 if __package__ in {None, ""}:  # pragma: no cover - direct script entry
     from data_modules.artifact_validator import OK_PROJECTION_STATUSES, REQUIRED_PROJECTION_WRITERS
+    from data_modules.chapter_commit_schema import review_matches_chapter
     from data_modules.project_phase import COMMIT_ARTIFACT_FILES, contract_files_for_chapter
     from data_modules.projection_log import latest_projection_run, projection_status_from_run
 else:
     from .artifact_validator import OK_PROJECTION_STATUSES, REQUIRED_PROJECTION_WRITERS
+    from .chapter_commit_schema import review_matches_chapter
     from .project_phase import COMMIT_ARTIFACT_FILES, contract_files_for_chapter
     from .projection_log import latest_projection_run, projection_status_from_run
 
 
 SCHEMA_VERSION = "webnovel-run-ledger/v1"
 LEDGER_REL = Path(".webnovel") / "run_ledger.json"
-WRITE_STEPS = ("draft", "review", "data", "commit", "projection", "backup")
+WRITE_STEPS = ("draft", "review", "polish", "data", "commit", "projection", "backup")
 
 
 def ledger_path(project_root: str | Path) -> Path:
@@ -62,9 +65,10 @@ def load_ledger(project_root: str | Path) -> dict[str, Any]:
 
 
 def save_ledger(project_root: str | Path, ledger: dict[str, Any]) -> Path:
+    from security_utils import atomic_write_json
     path = ledger_path(project_root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(ledger, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+    atomic_write_json(path, ledger, backup=False)
     return path
 
 
@@ -116,12 +120,14 @@ def record_write_step(
     root = Path(project_root)
     ledger = load_ledger(root)
     run = _write_run(ledger, chapter, mode)
+    if step in ("draft", "review", "commit"):
+        run["mode"] = mode or "default"
     input_signatures = {
-        str(name): file_signature(path)
+        str(name): file_signature(root / path)
         for name, path in (inputs or {}).items()
     }
     output_signatures = {
-        str(name): file_signature(path)
+        str(name): file_signature(root / path)
         for name, path in (outputs or {}).items()
     }
     entry = {
@@ -153,14 +159,15 @@ def _step_completed(run: dict[str, Any], step: str) -> dict[str, Any] | None:
     return entry if entry.get("status") == "completed" else None
 
 
-def _trusted_output(entry: dict[str, Any] | None, name: str) -> bool:
-    if not entry:
+def _trusted_output(entry: dict[str, Any] | None, name: str, path: Path | None) -> bool:
+    """Compare against the active book's artifact, not a stale absolute ledger path."""
+    if path is None:
         return False
-    outputs = entry.get("outputs") if isinstance(entry.get("outputs"), dict) else {}
-    expected = outputs.get(name)
-    if not isinstance(expected, dict):
+    outputs = (entry or {}).get("outputs") or {}
+    if not isinstance(outputs, dict):
         return False
-    return _same_signature(expected, file_signature(expected.get("path") or ""))
+    expected = outputs.get(name) or outputs.get(path.stem)
+    return _same_signature(expected, file_signature(path))
 
 
 def _trusted_input(entry: dict[str, Any] | None, name: str, path: Path | None) -> bool:
@@ -195,11 +202,64 @@ def _projection_done(project_root: Path, chapter: int) -> bool:
     return all(str(statuses.get(writer) or "") in OK_PROJECTION_STATUSES for writer in REQUIRED_PROJECTION_WRITERS)
 
 
-def _backup_exists(project_root: Path, chapter: int) -> bool:
-    backup_dir = project_root / ".webnovel" / "backups"
-    if not backup_dir.is_dir():
+def manuscript_hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
+def _same_facts(saved: bytes, current: dict) -> bool:
+    # Retry changes the projection receipt, never the accepted story facts.
+    try:
+        previous = json.loads(saved)
+    except (ValueError, UnicodeError):
         return False
-    return any(backup_dir.glob(f"ch{chapter:04d}*"))
+    return isinstance(previous, dict) and (
+        {k: v for k, v in previous.items() if k != "projection_status"}
+        == {k: v for k, v in current.items() if k != "projection_status"}
+    )
+
+
+def backup_evidence(project_root: Path, chapter: int) -> tuple[str, bool]:
+    """Return the verified source and whether an accepted manuscript diverged."""
+    manuscript = find_chapter_file(project_root, chapter)
+    if manuscript is None or not manuscript.is_file():
+        return "", True
+    facts = _commit_path(project_root, chapter)
+    commit = _read_json(facts)
+    if commit.get("meta", {}).get("status") != "accepted":
+        return "", False
+    expected = (commit.get("provenance") or {}).get("manuscript_sha256")
+    tag = f"ch{chapter:04d}"
+    backup_dir = project_root / ".webnovel" / "backups"
+    changed = False
+    try:
+        if expected and expected != manuscript_hash(manuscript):
+            return "", True
+        files = [manuscript, facts]
+        for pattern in (f"snapshot_{tag}_*", f"{tag}_*", tag):
+            for snapshot in backup_dir.glob(pattern):
+                saved = [snapshot / p.relative_to(project_root) for p in files]
+                if all(f.is_file() and f.resolve().is_relative_to(backup_dir.resolve()) for f in saved):
+                    if manuscript_hash(saved[0]) == manuscript_hash(manuscript) and _same_facts(saved[1].read_bytes(), commit):
+                        return snapshot.relative_to(project_root).as_posix(), False
+
+        if not (project_root / ".git").exists():
+            return "", False
+        for path in files:
+            ref = f"refs/tags/{tag}:{path.relative_to(project_root).as_posix()}"
+            saved_blob = subprocess.run(
+                ["git", "cat-file", "blob", ref], cwd=project_root,
+                capture_output=True, timeout=5, check=False,
+            )
+            if saved_blob.returncode:
+                return "", False
+            if path == facts and _same_facts(saved_blob.stdout, commit):
+                continue
+            if saved_blob.stdout.replace(b"\r\n", b"\n") != path.read_bytes().replace(b"\r\n", b"\n"):
+                changed = path == manuscript
+                return "", changed
+        return f"refs/tags/{tag}", False
+    except (OSError, subprocess.TimeoutExpired):
+        return "", changed
 
 
 def _latest_contract_mtime(project_root: Path, chapter: int) -> int:
@@ -208,6 +268,41 @@ def _latest_contract_mtime(project_root: Path, chapter: int) -> int:
         if path.is_file():
             mtimes.append(path.stat().st_mtime_ns)
     return max(mtimes or [0])
+
+
+def polish_matches(root: Path, chapter: int, text: Path, review: Path) -> bool:
+    run = load_ledger(root)["write"].get(_chapter_key(chapter), {})
+    entry = _step_completed(run, "polish")
+    return (_trusted_output(entry, "chapter_file", text) and _trusted_input(entry, "review_result", review)
+            and _trusted_output(_step_completed(run, "review"), "review_result", review))
+
+
+def check_artifact_version(root: Path, chapter: int, review: dict, extraction: dict, fulfillment=None) -> None:
+    """Reject cross-chapter reuse. A deliberate post-review edit needs a receipt."""
+    from data_modules.loop_events import resolve_closures
+    text = find_chapter_file(root, chapter)
+    digest = review.get("manuscript_sha256")
+    strict = (root / "设定集" / "创作方向.json").is_file() or (root / ".webnovel/revision.json").is_file()
+    if strict and text:
+        if not (review.get("review_mode") == "minimal" and review.get("review_skipped") is True):
+            expected_count = 3 if review.get("review_mode") == "fast" else 5
+            if not digest or not review.get("chapter") or len(review.get("dimension_results") or []) != expected_count:
+                raise ValueError("缺少对应正文的逐项审稿记录，请先运行 review-pipeline。")
+        contract = _read_json(root / ".story-system/reviews" / f"chapter_{chapter:03d}.review.json")
+        if fulfillment is not None:
+            for node in contract.get("must_check") or []:
+                if node not in fulfillment.get("planned_nodes", []) or (
+                    node not in fulfillment.get("covered_nodes", []) and node not in fulfillment.get("missed_nodes", [])
+                ):
+                    raise ValueError(f"履约记录缺少章纲节点 {node}")
+    if digest and (not text or (manuscript_hash(text) != digest and not polish_matches(
+            root, chapter, text, root / COMMIT_ARTIFACT_FILES[0]))):
+        raise ValueError("审稿后正文有变化，请核对润色记录或重新审稿。")
+    meta = extraction.get("chapter_meta")
+    rows = [extraction, meta] + list(extraction.get("accepted_events") or [])
+    if any(not review_matches_chapter(r, chapter) for r in rows if isinstance(r, dict)):
+        raise ValueError("事实提取结果中存在其他章号，不能复用。")
+    resolve_closures(root, chapter, extraction.get("accepted_events") or [])
 
 
 def build_write_resume_plan(
@@ -233,7 +328,19 @@ def build_write_resume_plan(
     steps: list[dict[str, str]] = []
     confirmations: list[dict[str, str]] = []
 
-    draft_trusted = bool(accepted_done or (chapter_file and _trusted_output(draft_entry, "chapter_file")))
+    backup, diverged = backup_evidence(root, chapter) if accepted_done else ("", False)
+    if accepted_done and diverged:
+        confirmations.append({"code": "accepted_text_changed",
+                              "message": "已入账正文缺失或与原稿不符，保留原提交和标签，使用 revision 创建独立修订仓。"})
+    polished = bool(chapter_file and not accepted_done and polish_matches(root, chapter, chapter_file, root / COMMIT_ARTIFACT_FILES[0]))
+    draft_trusted = bool(accepted_done or polished or (chapter_file and _trusted_output(draft_entry, "chapter_file", chapter_file)))
+    if chapter_file and not draft_entry and not accepted_done:
+        confirmations.append(
+            {
+                "code": "untracked_draft",
+                "message": "已有正文但缺少已完成的起草记录。请确认沿用或重写，不能直接覆盖。",
+            }
+        )
     if draft_entry and chapter_file and not draft_trusted:
         confirmations.append(
             {
@@ -241,7 +348,7 @@ def build_write_resume_plan(
                 "message": "正文文件与上次记录不一致，需要确认沿用手改正文还是重新起草。",
             }
         )
-    if draft_trusted and chapter_file and _latest_contract_mtime(root, chapter) > chapter_file.stat().st_mtime_ns:
+    if not accepted_done and draft_trusted and chapter_file and _latest_contract_mtime(root, chapter) > chapter_file.stat().st_mtime_ns:
         draft_trusted = False
         confirmations.append(
             {
@@ -252,11 +359,20 @@ def build_write_resume_plan(
     steps.append({"step": "draft", "action": "skip" if draft_trusted else "run", "reason": "正文可信" if draft_trusted else "正文缺失或已过期"})
 
     review_path = root / COMMIT_ARTIFACT_FILES[0]
-    review_trusted = bool(accepted_done or (draft_trusted and review_path.is_file() and _trusted_input(review_entry, "chapter_file", chapter_file)))
+    review_trusted = accepted_done or (
+        draft_trusted
+        and (polished or _trusted_input(review_entry, "chapter_file", chapter_file))
+        and _trusted_output(review_entry, "review_result", review_path)
+        and review_matches_chapter(_read_json(review_path), chapter)
+    )
     steps.append({"step": "review", "action": "skip" if review_trusted else "run", "reason": "审查结果匹配当前正文" if review_trusted else "正文变更后需要重审"})
 
     data_paths = [root / rel for rel in COMMIT_ARTIFACT_FILES[1:]]
-    data_trusted = bool(accepted_done or (review_trusted and all(path.is_file() for path in data_paths) and _trusted_input(data_entry, "chapter_file", chapter_file)))
+    data_trusted = accepted_done or (
+        review_trusted
+        and _trusted_input(data_entry, "chapter_file", chapter_file)
+        and all(_trusted_output(data_entry, path.stem, path) for path in data_paths)
+    )
     steps.append({"step": "data", "action": "skip" if data_trusted else "run", "reason": "故事事实提取可信" if data_trusted else "data artifacts 缺失或过期"})
 
     if accepted_done:
@@ -293,7 +409,7 @@ def build_write_resume_plan(
     )
     steps.append({"step": "projection", "action": projection_action, "reason": projection_reason})
 
-    backup_done = _backup_exists(root, chapter)
+    backup_done = bool(backup)
     backup_action = "skip" if backup_done else ("retry" if commit_status == "accepted" else "run")
     steps.append({"step": "backup", "action": backup_action, "reason": "备份已确认" if backup_done else "备份未确认"})
 
@@ -303,8 +419,14 @@ def build_write_resume_plan(
             resume_from = item["step"]
             break
 
+    if accepted_done and diverged:
+        resume_from = "revision"
+        for item in steps:
+            item.update(action="hold", reason="保留已接受版本，待核对正文变更")
+
     return {
         "schema_version": SCHEMA_VERSION,
+        "backup_evidence": backup,
         "stage": "write",
         "chapter": int(chapter),
         "mode": mode or "default",

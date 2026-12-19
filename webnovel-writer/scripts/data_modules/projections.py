@@ -49,7 +49,7 @@ def _projection_failed(payload: dict[str, Any]) -> bool:
     return any(str(value).startswith("failed:") or str(value) == "pending" for value in projection_status.values())
 
 
-def retry_projection(project_root: str | Path, *, chapter: int) -> dict[str, Any]:
+def retry_projection(project_root: str | Path, *, chapter: int, replay: bool = False) -> dict[str, Any]:
     root = Path(project_root)
     path = _commit_path(root, chapter)
     payload, error = _read_commit(path)
@@ -66,7 +66,19 @@ def retry_projection(project_root: str | Path, *, chapter: int) -> dict[str, Any
             "latest_projection_run": None,
         }
 
-    projected = ChapterCommitService(root).apply_projection_writers(payload)
+    from .run_ledger import backup_evidence, load_ledger, record_write_step
+    if payload.get("provenance", {}).get("manuscript_sha256") and backup_evidence(root, chapter)[1]:
+        return {"schema_version": SCHEMA_VERSION, "action": "retry", "ok": False, "chapter": chapter,
+                "error": "accepted_text_changed", "commit_path": str(path), "project_root": str(root),
+                "projection_status": payload["projection_status"], "latest_projection_run": None}
+    if not replay and not _projection_failed(payload):
+        projected = payload
+    else:
+        projected = ChapterCommitService(root).apply_projection_writers(payload, retry_only=not replay)
+        if f"chapter_{chapter:03d}" in load_ledger(root)["write"]:
+            record_write_step(root, chapter=chapter, step="projection",
+                              status="failed" if _projection_failed(projected) else "completed",
+                              inputs={"chapter_commit": path}, auto_handled=["重放投影" if replay else "仅重试未完成项"])
     latest_run = latest_projection_run(root, chapter=chapter)
     return {
         "schema_version": SCHEMA_VERSION,
@@ -94,7 +106,7 @@ def replay_projections(project_root: str | Path, *, start_chapter: int, end_chap
             "error": "invalid_chapter_range",
             "results": [],
         }
-    results = [retry_projection(root, chapter=chapter) for chapter in range(start_chapter, end_chapter + 1)]
+    results = [retry_projection(root, chapter=chapter, replay=True) for chapter in range(start_chapter, end_chapter + 1)]
     return {
         "schema_version": SCHEMA_VERSION,
         "action": "replay",

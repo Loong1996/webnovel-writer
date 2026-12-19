@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .commit_artifacts import extraction_dict, extraction_list, extraction_text
+from .commit_artifacts import extraction_dict, extraction_list, extraction_text, set_state_path
 from .config import DataModulesConfig
 from .index_manager import ChapterMeta, IndexManager, SceneMeta, StateChangeMeta
 
@@ -37,15 +37,16 @@ class IndexProjectionWriter:
         appearances_count = self._apply_appearances(manager, commit_payload)
         applied_count += appearances_count
 
-        state_changes_count = self._apply_state_changes(manager, commit_payload)
-        applied_count += state_changes_count
-
         entity_delta_count = 0
         for delta in self._collect_entity_deltas(commit_payload):
             result = manager.apply_entity_delta(delta)
             if result:
                 entity_delta_count += 1
                 applied_count += 1
+
+        # New entities must exist before their state changes reach current_json.
+        state_changes_count = self._apply_state_changes(manager, commit_payload)
+        applied_count += state_changes_count
         return {
             "applied": applied_count > 0,
             "writer": "index",
@@ -157,6 +158,13 @@ class IndexProjectionWriter:
             chapter = self._safe_int(change.get("chapter") or commit_payload.get("meta", {}).get("chapter"))
             if not entity_id or not field or chapter <= 0:
                 continue
+            # A retry may find the history row but still need to repair the card.
+            entity = manager.get_entity(entity_id)
+            if (entity and entity["id"] == entity_id and "new" in change
+                    and self._safe_int(entity.get("last_appearance")) <= chapter):
+                current = dict(entity.get("current_json") or {})
+                set_state_path(current, field, change["new"])
+                manager.update_entity_current(entity_id, current)
             old_value = self._stringify(change.get("old"))
             new_value = self._stringify(change.get("new"))
             reason = str(change.get("reason") or "").strip()
@@ -330,7 +338,11 @@ class IndexProjectionWriter:
             return default
 
     def _collect_entity_deltas(self, commit_payload: dict) -> list[dict]:
-        deltas = [dict(delta) for delta in extraction_list(commit_payload, "entity_deltas") if isinstance(delta, dict)]
+        default_chapter = self._safe_int(commit_payload.get("meta", {}).get("chapter"))
+        deltas = [
+            {**delta, "chapter": delta.get("chapter") or default_chapter}
+            for delta in extraction_list(commit_payload, "entity_deltas") if isinstance(delta, dict)
+        ]
         for event in extraction_list(commit_payload, "accepted_events"):
             if not isinstance(event, dict):
                 continue
@@ -379,7 +391,7 @@ class IndexProjectionWriter:
                         "canonical_name": str(payload.get("name") or event.get("subject") or entity_id).strip(),
                         "type": str(payload.get("type") or "物品").strip() or "物品",
                         "current": current,
-                        "desc": str(payload.get("description") or "").strip(),
+                        **({"desc": str(payload.get("description") or "").strip()} if "description" in payload else {}),
                         "chapter": chapter,
                     }
                 )

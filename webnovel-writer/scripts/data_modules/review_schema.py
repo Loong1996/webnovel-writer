@@ -64,7 +64,7 @@ class ReviewIssue:
             self.severity = "medium"
         if self.category not in VALID_CATEGORIES:
             self.category = "other"
-        if self.blocking is None:
+        if self.blocking is None or self.severity == "critical":
             self.blocking = self.severity == "critical"
 
     def to_dict(self) -> Dict[str, Any]:

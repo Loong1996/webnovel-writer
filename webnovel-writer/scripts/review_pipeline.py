@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -25,6 +26,9 @@ def _ensure_scripts_path() -> None:
 
 _ensure_scripts_path()
 
+from data_modules.chapter_commit_schema import review_matches_chapter
+from chapter_paths import find_chapter_file
+from data_modules.run_ledger import manuscript_hash, record_write_step
 from data_modules.review_author_view import render_review_author_view
 from data_modules.review_schema import append_ai_flavor_anti_patterns, parse_review_output
 
@@ -91,6 +95,11 @@ def render_review_report(payload: Dict[str, Any]) -> str:
         ]
         lines.append(f"- 严重级别统计：{', '.join(ordered)}")
 
+    if result.get("dimension_results"):
+        lines.extend(["", "## 逐项审查", ""])
+        for item in result["dimension_results"]:
+            lines.append(f"- {item['dimension']}：{item['conclusion']}")
+
     lines.extend(["", "## 阻断问题", ""])
     if blocking_issues:
         for index, issue in enumerate(blocking_issues, start=1):
@@ -149,12 +158,64 @@ def build_review_artifacts(
     chapter: int,
     review_results_path: Path,
     report_file: str = "",
+    review_mode: str | None = None,
 ) -> Dict[str, Any]:
     raw = json.loads(review_results_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or not review_matches_chapter(raw, chapter):
+        raise ValueError(f"review_result.chapter does not match chapter {chapter}")
+    issues = raw.get("issues")
+    if not isinstance(issues, list) or not all(isinstance(item, dict) for item in issues):
+        raise ValueError("review_result.issues must be a list of objects")
+    dimensions = raw.get("dimension_results")
+    if not review_mode and raw.get("review_mode") in ("default", "fast"):
+        review_mode = raw["review_mode"]
+    text = find_chapter_file(project_root, chapter)
+    if text and ((project_root / "设定集" / "创作方向.json").is_file()
+                 or (project_root / ".webnovel" / "revision.json").is_file()):
+        review_mode = review_mode or "default"
+    if text and raw.get("manuscript_sha256") and raw["manuscript_sha256"] != manuscript_hash(text):
+        raise ValueError("不能用旧审稿结果覆盖正文变更，请重新核对。")
+    if review_mode or "dimension_results" in raw:
+        if not isinstance(dimensions, list) or not dimensions or any(
+            not isinstance(row, dict) or not isinstance(row.get("dimension"), str)
+            or not row["dimension"].strip() or not isinstance(row.get("conclusion"), str)
+            or not row["conclusion"].strip() for row in dimensions
+        ):
+            raise ValueError("invalid dimension_results")
+        fast = {"setting", "timeline", "continuity"}
+        full = fast | {"character", "logic"}
+        allowed = {"fast": [fast], "default": [full], None: [fast, full]}[review_mode]
+        actual = {row["dimension"] for row in dimensions}
+        if len(dimensions) != len(actual) or actual not in allowed:
+            raise ValueError("dimension_results must cover each required reviewer dimension exactly once")
+        if review_mode:
+            if "chapter" not in raw or not str(raw.get("summary") or "").strip():
+                raise ValueError("reviewer must include chapter and summary")
+            for item in issues:
+                if (item.get("category") not in actual or item.get("severity") not in ("critical", "high", "medium", "low")
+                        or not isinstance(item.get("blocking"), bool)
+                        or not all(isinstance(item.get(key), str) and item[key].strip()
+                                   for key in ("location", "description", "evidence", "fix_hint"))):
+                    raise ValueError("incomplete reviewer issue")
+            for row in dimensions:
+                has_issue = any(issue["category"] == row["dimension"] for issue in issues)
+                if has_issue == (row["conclusion"].strip() == "pass"):
+                    raise ValueError("reviewer conclusion contradicts issues")
     result = parse_review_output(chapter=chapter, raw=raw)
+    if review_mode:
+        for key in ("issues_count", "blocking_count", "has_blocking"):
+            value = getattr(result, key)
+            if type(raw.get(key)) is not type(value) or raw[key] != value:
+                raise ValueError(f"reviewer {key} contradicts issues")
     anti_patterns_added = append_ai_flavor_anti_patterns(project_root, result)
     metrics = result.to_metrics_dict(report_file=report_file)
     normalized_review = result.to_dict()
+    if dimensions is not None:
+        normalized_review["dimension_results"] = dimensions
+    if text:
+        normalized_review["manuscript_sha256"] = manuscript_hash(text)
+    if review_mode:
+        normalized_review["review_mode"] = review_mode
     review_results_path.parent.mkdir(parents=True, exist_ok=True)
     review_results_path.write_text(
         json.dumps(normalized_review, ensure_ascii=False, indent=2),
@@ -174,12 +235,14 @@ def main() -> None:
     parser.add_argument("--project-root", required=True)
     parser.add_argument("--chapter", type=int, required=True)
     parser.add_argument("--review-results", required=True)
+    parser.add_argument("--review-mode", choices=["default", "fast"])
     parser.add_argument("--metrics-out", default="")
     parser.add_argument("--report-file", default="")
     parser.add_argument("--save-metrics", action="store_true",
                         help="直接写入 index.db，省去单独调用 save-review-metrics")
 
     args = parser.parse_args()
+    started = time.monotonic()
     project_root = Path(args.project_root)
     review_results_path = Path(args.review_results)
 
@@ -188,6 +251,7 @@ def main() -> None:
         chapter=args.chapter,
         review_results_path=review_results_path,
         report_file=args.report_file,
+        review_mode=args.review_mode,
     )
 
     if args.metrics_out:
@@ -211,6 +275,19 @@ def main() -> None:
         config = DataModulesConfig.from_project_root(project_root)
         manager = IndexManager(config)
         manager.save_review_metrics(_build_review_metrics_record(payload["metrics"]))
+
+    from data_modules.run_ledger import _commit_status, load_ledger
+    text = find_chapter_file(project_root, args.chapter)
+    if text and _commit_status(project_root, args.chapter) != "accepted":
+        mode = payload["review_result"].get("review_mode", "default")
+        steps = load_ledger(project_root)["write"].get(f"chapter_{args.chapter:03d}", {}).get("steps", {})
+        if "draft" not in steps:
+            record_write_step(project_root, chapter=args.chapter, step="draft", mode=mode, status="completed",
+                              outputs={"chapter_file": text}, auto_handled=["审稿时核对现有正文"])
+        record_write_step(project_root, chapter=args.chapter, step="review", mode=mode, status="completed",
+                          inputs={"chapter_file": text}, outputs={"review_result": review_results_path},
+                          problems=["审查有阻断项"] if payload["review_result"]["blocking_count"] else [],
+                          duration_ms=round(1000 * (time.monotonic() - started)))
 
     print(json.dumps(payload, ensure_ascii=False, indent=2))
 

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import csv
+import json
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from reference_search import (
     CSV_CONFIG,
@@ -45,6 +48,33 @@ class StorySystemRoutingError(ValueError):
     """Raised when story-system cannot select a route row."""
 
 
+class BookDirection(BaseModel):
+    """Book-owned creative constraints take precedence over keyword guesses."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, str_min_length=1)
+    primary_genre: str
+    canonical_genre: str
+    core_tone: str
+    pacing_strategy: str
+    themes: list[str] = Field(default_factory=list)
+    constraints: list[str] = Field(default_factory=list)
+    risks: list[str] = Field(default_factory=list)
+    volume_goals: dict[str, str] = Field(default_factory=dict)
+
+    @classmethod
+    def load(cls, root: Path) -> BookDirection | None:
+        path = Path(root) / "设定集" / "创作方向.json"
+        if not path.exists():
+            return None
+        try:
+            direction = cls.model_validate(json.loads(path.read_text(encoding="utf-8-sig")))
+        except (OSError, ValueError) as exc:
+            raise StorySystemRoutingError(f"请检查 {path} 的创作方向配置。{exc}") from exc
+        if direction.canonical_genre not in GENRE_CANONICAL:
+            raise StorySystemRoutingError(f"创作方向中的 canonical_genre 需为已有中文主分类，见 {path}")
+        return direction
+
+
 def _validate_explicit_genre_source(genre: Optional[str]) -> Optional[str]:
     normalized = str(genre or "").strip()
     if not normalized:
@@ -59,8 +89,9 @@ def _validate_explicit_genre_source(genre: Optional[str]) -> Optional[str]:
 
 
 class StorySystemEngine:
-    def __init__(self, csv_dir: str | Path):
+    def __init__(self, csv_dir: str | Path, *, direction: BookDirection | None = None):
         self.csv_dir = Path(csv_dir)
+        self.direction = direction
 
     def build(
         self,
@@ -92,8 +123,8 @@ class StorySystemEngine:
 
         # Reasoning layer — try routed genre first, then original genre
         canonical_genre = str(route.get("meta", {}).get("canonical_genre", "") or "").strip()
-        reasoning = self._load_reasoning(canonical_genre)
-        if not reasoning and genre:
+        reasoning = {} if self.direction else self._load_reasoning(canonical_genre)
+        if not reasoning and genre and not self.direction:
             fallback_genre = self._primary_resolved_genre(genre) or genre
             if fallback_genre != canonical_genre:
                 reasoning = self._load_reasoning(fallback_genre)
@@ -121,6 +152,7 @@ class StorySystemEngine:
                 "master_constraints": {
                     "core_tone": route["core_tone"],
                     "pacing_strategy": route["pacing_strategy"],
+                    **(self.direction.model_dump(exclude={"canonical_genre", "primary_genre"}) if self.direction else {}),
                 },
                 "base_context": [r for r in ranked if r.get("_priority_rank", 999) < 999],
                 "source_trace": source_trace,
@@ -162,11 +194,17 @@ class StorySystemEngine:
         }
 
     def _route(self, query: str, genre: Optional[str]) -> Dict[str, Any]:
+        if self.direction:
+            return self._book_route(self.direction, "book_direction")
         route_rows = self._load_csv_rows("题材与调性推理")
-        query_text = self._normalize_text(" ".join([query or "", genre or ""]))
         inferred_canonical = "" if genre else self._infer_genre_from_text(query)
 
-        matched = None
+        # When a genre is supplied, a passing reference in the scene cannot
+        # override it. Prefer explicit names to incidental, shorter keywords.
+        query_text = self._normalize_text(genre or query)
+        genre_tokens = {self._normalize_text(t) for t in self._split_genre_value(genre)} if genre else set()
+        primary = self._primary_resolved_genre(genre)
+        matches = []
         route_source = ""
         for row in route_rows:
             aliases = (
@@ -174,10 +212,19 @@ class StorySystemEngine:
                 + self._split_multi_value(row.get("意图与同义词"))
                 + self._split_multi_value(row.get("题材别名"))
             )
-            if any(alias and self._normalize_text(alias) in query_text for alias in aliases):
-                matched = row
-                route_source = "keyword_or_alias_match"
-                break
+            name = self._normalize_text(row.get("题材/流派"))
+            if name and name not in GENRE_CANONICAL and (not genre or primary not in GENRE_CANONICAL):
+                aliases.append(name)
+            allowed = self._resolve_genre_values(row.get("适用题材"))
+            if genre and primary in GENRE_CANONICAL and allowed and primary not in allowed and "全部" not in allowed:
+                continue
+            for alias in aliases:
+                term = self._normalize_text(alias)
+                if term and (term in genre_tokens if genre else term in query_text):
+                    matches.append(((term == query_text, len(term), term == name), row))
+        matched = max(matches, key=lambda item: item[0])[1] if matches else None
+        if matched:
+            route_source = "keyword_or_alias_match"
         if matched is None and genre:
             matched = self._fallback_row_for_genre(route_rows, genre)
             if matched is not None:
@@ -186,6 +233,12 @@ class StorySystemEngine:
             matched = self._fallback_row_for_genre(route_rows, inferred_canonical)
             if matched is not None:
                 route_source = "inferred_genre_fallback"
+        if matched and matched.get("_ambiguous"):
+            category = self._primary_resolved_genre(genre or inferred_canonical)
+            return self._book_route(BookDirection(
+                primary_genre=genre or inferred_canonical, canonical_genre=category,
+                core_tone="依本书设定集与总纲", pacing_strategy="以本卷目标及章纲为准",
+            ), "category_only")
         if matched is None:
             raise self._routing_error(query=query, genre=genre, route_rows=route_rows)
 
@@ -198,7 +251,7 @@ class StorySystemEngine:
             for resolved in [resolve_genre(raw) or str(raw or "").strip()]
             if resolved and resolved != "全部"
         ]
-        if explicit_canonical and explicit_canonical != "全部":
+        if explicit_canonical in GENRE_CANONICAL and explicit_canonical != "全部":
             if not row_canonicals or explicit_canonical in row_canonicals or canonical_genre in ("", "全部"):
                 canonical_genre = explicit_canonical
         elif inferred_canonical and inferred_canonical != "全部":
@@ -208,7 +261,7 @@ class StorySystemEngine:
             resolved_primary = resolve_genre(primary_genre)
             if resolved_primary in GENRE_CANONICAL:
                 canonical_genre = resolved_primary
-            elif explicit_canonical and explicit_canonical != "全部":
+            elif explicit_canonical in GENRE_CANONICAL and explicit_canonical != "全部":
                 canonical_genre = explicit_canonical
         genre_filter = canonical_genre if canonical_genre not in ("", "全部") else ""
         return {
@@ -228,6 +281,25 @@ class StorySystemEngine:
             "genre_filter": genre_filter,
             "default_query": str(matched.get("默认查询词") or "").strip(),
             "source_trace": [{"table": "题材与调性推理", "id": matched.get("编号", ""), "reason": route_source}],
+        }
+
+    @staticmethod
+    def _book_route(direction: BookDirection, source: str) -> Dict[str, Any]:
+        # Do not inject conflicting stock constraints into an authored profile.
+        origin = "设定集/创作方向.json" if source == "book_direction" else "题材大类"
+        common = {
+            "genre_filter": direction.canonical_genre,
+            "recommended_base_tables": [],
+            "recommended_dynamic_tables": [] if source == "book_direction" else ["场景写法", "写作技法"],
+        }
+        return {
+            "meta": {**common, "primary_genre": direction.primary_genre,
+                     "canonical_genre": direction.canonical_genre, "route_source": source},
+            "core_tone": direction.core_tone, "pacing_strategy": direction.pacing_strategy,
+            "route_anti_patterns": [{"text": text, "source_table": origin, "source_id": str(i)}
+                                    for i, text in enumerate(direction.risks, 1)],
+            "source_trace": [{"table": origin, "id": direction.primary_genre, "reason": source}],
+            **common,
         }
 
     def _collect_tables(self, query: str, tables: List[str], genre: str, top_k: int) -> List[Dict[str, Any]]:
@@ -352,6 +424,7 @@ class StorySystemEngine:
             for value in self._resolve_genre_values(genre)
             if value
         }
+        possible = []
         for row in rows:
             candidates = (
                 self._split_genre_value(row.get("适用题材"))
@@ -364,8 +437,12 @@ class StorySystemEngine:
                 if candidate
             }
             if genre_texts.intersection(resolved_candidates):
-                return row
-        return None
+                if self._normalize_text(row.get("题材/流派")) in genre_texts:
+                    return row
+                possible.append(row)
+        if len(possible) > 1:
+            return {"_ambiguous": True}
+        return possible[0] if possible else None
 
     def _infer_genre_from_text(self, text: str) -> str:
         """Infer a canonical genre from plain query text before default routing."""
@@ -442,7 +519,7 @@ class StorySystemEngine:
 
         for row in combined:
             row["_combined_rank_score"] = self._combined_rank_score(
-                int(row.get("_priority_rank") or 999),
+                int(row.get("_priority_rank", 999)),
                 int(row.get("_chapter_keyword_score") or 0),
                 max_priority=max_priority,
                 max_chapter_score=max_chapter_score,

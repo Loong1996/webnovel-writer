@@ -11,7 +11,7 @@ from runtime_compat import enable_windows_utf8_stdio
 
 from data_modules.runtime_contract_builder import RuntimeContractBuilder
 from data_modules.story_contracts import persist_runtime_contracts, persist_story_seed
-from data_modules.story_system_engine import StorySystemEngine, StorySystemRoutingError, is_placeholder_query
+from data_modules.story_system_engine import BookDirection, StorySystemEngine, StorySystemRoutingError, is_placeholder_query
 from chapter_outline_loader import load_chapter_execution_directive
 
 
@@ -59,6 +59,7 @@ def main() -> None:
     parser.add_argument("--genre", default="")
     parser.add_argument("--chapter", type=int, default=0)
     parser.add_argument("--persist", action="store_true")
+    parser.add_argument("--no-retrieval", action="store_true", help="只刷新合同，不调用历史检索")
     parser.add_argument("--emit-runtime-contracts", action="store_true")
     parser.add_argument("--csv-dir", default="")
     parser.add_argument("--format", choices=["json", "markdown", "both"], default="json")
@@ -76,8 +77,8 @@ def main() -> None:
         if args.chapter
         else {}
     )
-    engine = StorySystemEngine(csv_dir=csv_dir)
     try:
+        engine = StorySystemEngine(csv_dir=csv_dir, direction=BookDirection.load(project_root))
         contract = engine.build(
             query=args.query,
             genre=args.genre or None,
@@ -99,6 +100,12 @@ def main() -> None:
             raise ValueError("--emit-runtime-contracts 需要 --chapter")
         volume_brief, review_contract = RuntimeContractBuilder(project_root).build_for_chapter(args.chapter)
         persist_runtime_contracts(project_root, args.chapter, volume_brief, review_contract)
+        if args.persist and not args.no_retrieval:
+            from data_modules.config import DataModulesConfig
+            from data_modules.prewrite_retrieval import history
+            evidence = history(DataModulesConfig.from_project_root(project_root), args.chapter, prefetch=True)
+            if evidence:
+                contract["history_retrieval"] = evidence
 
     print(_render_output(args.format, contract))
 

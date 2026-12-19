@@ -49,3 +49,19 @@ if ($LASTEXITCODE -ne 0 -or -not $book) { throw '无法定位书仓' }
 - 不依赖钩子代替原版检查。核对 `run-ledger write-resume`、当前正文、审稿章号和三份提取结果。遇到作者手改或已有提交，遵循原技能的确认和恢复步骤。
 - 依次执行写前、提交前、提交后检查。只通过运行时维护正式提交和索引。资料更新失败先报告原因，仅补跑 `projections retry` 或按授权重放，不重复提交、不重写正文。核对 Git 标签与正文后再判断备份是否完成。
 - 向量与重排服务有独立配置。处理未公开作品前核对数据去向，未经允许不向外部检索服务发送书稿，不输出密钥。服务故障时不得伪报整章成功。
+
+## 书内方向、检索与修订
+
+- 原版技能和四份角色共用同一套文件。本段只说明 Codex 的执行方式。项目有 `设定集/创作方向.json` 时先核对作者的总纲和设定。主分类、调性、节奏、分卷目标和约束由该配置提供。没有配置时仍支持已有中文分类。大类命中多个流派时保留大类，不按表格次序指定细分流派。
+- 依原技能运行 `story-system`，使用真实章目标，带上 `--persist --emit-runtime-contracts`。只有本书已启用百炼且获得授权时才预取历史；没有外发授权时，两处命令都加 `--no-retrieval`。独立上下文角色读取 `memory-contract load-context` 的 `sections.history_retrieval`，核对来源章号、内容与最新有效事实。摘要、相似片段和章纲不能代替原文。检索状态为 degraded 时向作者说明原因。
+- 委派 reviewer 时按原规约返回逐项结论，每条问题给出位置、证据、建议和布尔 blocking。提醒核对读者第一次看到信息的顺序、场景过渡、人物做决定的依据和物品归属。默认审稿给 `review-pipeline` 加 `--review-mode default`，快速模式用 `--review-mode fast`。保留问题记录，不能把缺失维度当作通过。原版 minimal 仅按用户明确选择使用。
+- 对应审稿结果生成后，若主笔按技能仅润色表达，核对事实无变化后用下例登记原审稿和最终正文。实质性改稿不能用此步骤代替重审。data-agent 的履约节点应逐项对应 `must_check` 原文。闭合伏笔在 `open_loop_closed.payload.loop_id` 引用埋设事件 ID，另写答案。数据角色仍是三份提取文件的唯一写入者。
+
+```powershell
+$inputs = @{review_result='.webnovel/tmp/review_results.json'} | ConvertTo-Json -Compress
+$outputs = @{chapter_file=$chapterFile} | ConvertTo-Json -Compress
+& $python -X utf8 $cli --project-root $book run-ledger record-write-step --chapter $number --step polish --status completed --inputs-json ($inputs.Replace('"','\"')) --outputs-json ($outputs.Replace('"','\"'))
+```
+
+- 首次迁移先用 `doctor --chapter N --deep` 和 `repair-book` 预览，在书外选新文件后用 `repair-book --apply --backup <新ZIP路径>` 刷新派生资料。此操作保留章节正文、已接受事实和 Git 标签。用 `projections retry --chapter N` 仅补未完成项。没有必要就不全量重放。
+- 对已接受的正文做实质修订时，按 [独立修订流程](codex/revision.md) 隔离重建。原书、验收仓与待确认稿不能混用。未经作者确认，不切换正式版本。

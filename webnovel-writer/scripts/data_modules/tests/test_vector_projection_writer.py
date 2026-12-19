@@ -177,3 +177,12 @@ async def test_run_store_coro_works_inside_active_event_loop():
         return 3
 
     assert writer._run_store_coro(store()) == 3
+
+
+def test_partial_embedding_is_not_reported_as_done(tmp_path, monkeypatch):
+    writer = VectorProjectionWriter(tmp_path)
+    monkeypatch.setattr(writer, "_collect_chunks", lambda _: [{}, {}])
+    monkeypatch.setattr(writer, "_store_chunks", lambda _: 1)
+    result = writer.apply({"meta": {"status": "accepted"}})
+    assert result["applied"] is False
+    assert result["reason"] == "error:partial_store"

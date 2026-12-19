@@ -6,14 +6,17 @@ from pathlib import Path
 from typing import Any, Dict
 
 from chapter_outline_loader import volume_num_for_chapter_from_state
+from chapter_paths import find_chapter_file
 
 from .chapter_commit_schema import (
     DisambiguationResult,
     ExtractionResult,
     FulfillmentResult,
     ReviewResult,
+    review_matches_chapter,
 )
-from .commit_artifacts import extraction_list
+from .commit_artifacts import extraction_list, extraction_result_from_commit, extraction_text
+from .run_ledger import check_artifact_version, manuscript_hash, _same_facts, _commit_status
 from .config import DataModulesConfig
 from .event_log_store import EventLogStore
 from .event_projection_router import EventProjectionRouter
@@ -39,6 +42,8 @@ class ChapterCommitService:
         extraction_result: Dict[str, Any],
     ) -> Dict[str, Any]:
         review = ReviewResult.model_validate(review_result)
+        if not review_matches_chapter(review_result, chapter):
+            raise ValueError(f"review_result.chapter does not match chapter {chapter}")
         fulfillment = FulfillmentResult.model_validate(fulfillment_result)
         disambiguation = DisambiguationResult.model_validate(disambiguation_result)
         extraction = ExtractionResult.model_validate(extraction_result)
@@ -51,6 +56,9 @@ class ChapterCommitService:
             chapter, extraction.accepted_events
         )
         extraction_payload = extraction.model_dump()
+        if not rejected:
+            check_artifact_version(self.project_root, chapter, review_result, extraction_payload, fulfillment_result)
+        text = find_chapter_file(self.project_root, chapter)
         extraction_payload["accepted_events"] = accepted_events
         return {
             "meta": {
@@ -68,6 +76,7 @@ class ChapterCommitService:
                 "write_fact_role": "chapter_commit",
                 "projection_role": "derived_read_models",
                 "legacy_state_role": "projection_only",
+                **({"manuscript_sha256": manuscript_hash(text)} if text else {}),
             },
             "outline_snapshot": {
                 "planned_nodes": fulfillment.planned_nodes,
@@ -92,6 +101,9 @@ class ChapterCommitService:
         target = self.project_root / ".story-system" / "commits"
         target.mkdir(parents=True, exist_ok=True)
         path = target / f"chapter_{int(payload['meta']['chapter']):03d}.commit.json"
+        if path.exists() and _commit_status(self.project_root, int(payload["meta"]["chapter"])) == "accepted":
+            if not _same_facts(path.read_bytes(), payload):
+                raise ValueError("已接受的章节事实不能被覆盖，请创建独立修订仓。")
         write_json(path, payload)
         return path
 
@@ -120,7 +132,7 @@ class ChapterCommitService:
             return f"failed:{reason[6:] or 'writer_error'}"
         return "skipped"
 
-    def apply_projection_writers(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def apply_projection_writers(self, payload: Dict[str, Any], *, retry_only: bool = False) -> Dict[str, Any]:
         status = str((payload.get("meta") or {}).get("status") or "")
         if status not in {"accepted", "rejected"}:
             return payload
@@ -131,9 +143,18 @@ class ChapterCommitService:
 
         writers = self._projection_writers()
         required_writers = set(EventProjectionRouter().required_writers(payload))
+        if status == "accepted":
+            cfg = DataModulesConfig.from_project_root(self.project_root)
+            if ((cfg.bailian_active or cfg.bm25_only) and
+                    (extraction_text(payload, "summary_text") or extraction_list(payload, "scenes"))):
+                required_writers.add("vector")
         writer_results: dict[str, dict[str, Any]] = {}
         for name, writer in writers.items():
-            if name not in required_writers:
+            previous = payload["projection_status"].get(name)
+            if retry_only and previous in ("done", "skipped"):
+                writer_results[name] = {"status": previous, "reason": "preserved"}
+                continue
+            if name not in required_writers and not (retry_only and str(previous).startswith("failed:")):
                 payload["projection_status"][name] = "skipped"
                 writer_results[name] = {"status": "skipped", "reason": "not_required"}
                 continue
@@ -170,7 +191,7 @@ class ChapterCommitService:
             chapter = int((payload.get("meta") or {}).get("chapter") or 0)
             event_store = EventLogStore(self.project_root)
             accepted_events = extraction_list(payload, "accepted_events")
-            extraction = payload.setdefault("extraction_result", {})
+            extraction = payload.setdefault("extraction_result", extraction_result_from_commit(payload))
             if not isinstance(extraction, dict):
                 extraction = {}
                 payload["extraction_result"] = extraction

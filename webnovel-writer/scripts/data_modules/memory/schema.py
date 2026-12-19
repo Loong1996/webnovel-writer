@@ -37,6 +37,8 @@ CATEGORY_KEY_RULES: Dict[str, tuple[str, ...]] = {
 
 def memory_item_key(item: "MemoryItem") -> tuple:
     """根据 category 规则计算 MemoryItem 的去重 key。供 store/compactor 共用。"""
+    if item.category == "open_loop" and (item.payload or {}).get("loop_id"):
+        return ("loop_id", item.payload["loop_id"])
     fields = CATEGORY_KEY_RULES.get(item.category)
     if not fields:
         return (item.id,)

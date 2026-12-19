@@ -97,6 +97,13 @@ class DataModulesConfig:
 
     def __post_init__(self):
         bailian.configure(self)
+        # Offline revision sandboxes must not inherit a provider from the shell.
+        stage = Path(self.project_root) / ".webnovel" / "revision.json"
+        if stage.is_file():
+            import json
+            settings = json.loads(stage.read_text(encoding="utf-8"))
+            if not settings.get("with_bailian") or not self.bailian_active:
+                self.bm25_only = True
 
     @property
     def webnovel_dir(self) -> Path:
@@ -145,7 +152,12 @@ class DataModulesConfig:
         return self.story_system_dir / "anti_patterns.json"
 
 
+    # Explicit per-process / per-book opt-in. Provider outages alone never
+    # switch a vector-enabled project to a successful keyword-only run.
+    bm25_only: bool = field(default_factory=lambda: os.getenv("WEBNOVEL_BM25_ONLY", "").strip() == "1")
+
     # ================= Embedding API 配置 =================
+    bailian_active: bool = field(default=False, init=False)
     embed_api_type: str = "openai"
     embed_base_url: str = field(default_factory=lambda: os.getenv("EMBED_BASE_URL", "https://api-inference.modelscope.cn/v1"))
     embed_model: str = field(default_factory=lambda: os.getenv("EMBED_MODEL", "Qwen/Qwen3-Embedding-8B"))

@@ -53,3 +53,16 @@ def test_load_chapter_execution_directive_from_volume_outline(tmp_path):
     assert "不得离开宗门" in directive["forbidden_zones"]
     assert "借据" in directive["key_entities"]
     assert directive["chapter_end_open_question"] == "谁改了借据？"
+
+
+def test_plan_fields_do_not_leak_into_adjacent_directives():
+    from chapter_outline_loader import parse_chapter_execution_directive
+
+    result = parse_chapter_execution_directive(
+        "章内时间跨度：二十分钟\n与上章时间差：一天\n倒计时状态：封闸前\n爽点：识破谎话\n"
+        "关键实体：旧灯、船票\n本章变化：交灯、留票"
+    )
+    assert result["key_entities"] == ["旧灯", "船票"]
+    assert result["chapter_span"] == "二十分钟"
+    assert result["countdown"] == "封闸前"
+    assert result["chapter_change"] == "交灯、留票"

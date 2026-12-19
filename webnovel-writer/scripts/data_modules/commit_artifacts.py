@@ -51,6 +51,23 @@ def extraction_text(commit_payload: dict[str, Any], field: str) -> str:
     return str(value or "").strip()
 
 
+def set_state_path(target: dict, path: str, value: Any) -> None:
+    """支持点号路径写入嵌套字典：'power.realm' → target['power']['realm']=value。"""
+    if not isinstance(target, dict) or not path:
+        return
+    if "." not in path:
+        target[path] = value
+        return
+    parts = path.split(".")
+    cursor = target
+    for part in parts[:-1]:
+        nxt = cursor.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cursor[part] = nxt
+        cursor = nxt
+    cursor[parts[-1]] = value
+
 def entity_delta_metadata(delta: dict[str, Any]) -> dict[str, Any]:
     """Read supplied metadata, preferring top-level fields over payload aliases.
 

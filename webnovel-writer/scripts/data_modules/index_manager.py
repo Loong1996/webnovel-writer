@@ -674,6 +674,8 @@ class IndexManager(IndexChapterMixin, IndexEntityMixin, IndexDebtMixin, IndexRea
 
         metadata = entity_delta_metadata(delta)
         existing = self.get_entity(entity_id) or {}
+        if chapter and existing.get("id") == entity_id and int(existing.get("last_appearance") or 0) > chapter:
+            return False
         canonical_name = str(
             metadata.get("canonical_name", existing.get("canonical_name")) or entity_id
         ).strip() or entity_id

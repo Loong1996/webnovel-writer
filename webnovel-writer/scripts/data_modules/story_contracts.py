@@ -182,6 +182,11 @@ def persist_story_seed(
     paths = StoryContractPaths.from_project_root(project_root)
     paths.root.mkdir(parents=True, exist_ok=True)
     paths.chapters_dir.mkdir(parents=True, exist_ok=True)
+    # Refresh generated suggestions without deleting reviewed or authored notes.
+    saved = read_json_if_exists(paths.anti_patterns_json) or []
+    retained = [item for item in saved if isinstance(item, dict) and
+                item.get("source_table") in (None, "", "author", "manual", "review_extracted")]
+    anti_patterns = merge_anti_patterns(anti_patterns, retained)
     write_json(paths.master_json, master_payload)
     write_json(paths.anti_patterns_json, anti_patterns)
     write_marked_markdown(paths.master_json.with_suffix(".md"), render_master_markdown(master_payload))

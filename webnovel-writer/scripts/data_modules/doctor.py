@@ -291,6 +291,9 @@ def _sqlite_checks(project_root: Path) -> list[dict[str, Any]]:
 
 def _rag_checks(project_root: Path) -> list[dict[str, Any]]:
     cfg = DataModulesConfig.from_project_root(project_root)
+    if cfg.bm25_only:
+        return [_check("rag.bm25_only", status=CHECK_OK, severity="info",
+                       message="仅使用本地 BM25，未启用向量和重排请求。")]
     checks: list[dict[str, Any]] = []
     for key, present, base_url, model in (
         ("embed", bool(str(cfg.embed_api_key or "").strip()), cfg.embed_base_url, cfg.embed_model),
@@ -371,6 +374,19 @@ def _projection_log_checks(project_root: Path, snapshot: ProjectPhaseSnapshot) -
             repair="查看 projection_log.jsonl 的 writers 字段，修复后补跑 projection retry/replay。" if not status_ok else "",
         )
     ]
+
+
+def _book_checks(root: Path, chapter: int, *, deep: bool) -> list[dict[str, Any]]:
+    from data_modules.book_health import inspect_contracts, loop_repairs
+    try:
+        notes = inspect_contracts(root, chapter)
+        if deep:
+            for row in loop_repairs(root):
+                notes.append(("loop", f"第{row['chapter']}章已回收 {row['ref']}，当前伏笔记录仍有冲突。"))
+    except (ValueError, TypeError, AttributeError, OSError, KeyError) as exc:
+        return [_check("book.invalid", status=CHECK_ERROR, severity="error", message=str(exc))]
+    return [_check(f"book.{key}", status=CHECK_WARNING, severity="warning", message=text,
+                   repair="先运行 repair-book 预览受影响的派生文件。") for key, text in notes]
 
 
 def _python_checks() -> list[dict[str, Any]]:
@@ -508,6 +524,7 @@ def build_doctor_report(
         checks.extend(_sqlite_checks(root))
         checks.extend(_projection_log_checks(root, snapshot))
         checks.extend(_rag_checks(root))
+        checks.extend(_book_checks(root, snapshot.target_chapter, deep=deep))
 
     checks.extend(_python_checks())
     if deep:

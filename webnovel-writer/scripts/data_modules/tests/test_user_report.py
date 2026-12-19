@@ -132,7 +132,22 @@ def _write_success_case(project_root: Path, *, chapter: int = 1) -> None:
     _write_review(project_root, chapter=chapter)
     _write_data_artifacts(project_root)
     _write_commit(project_root, _commit_payload(chapter=chapter))
-    (project_root / ".webnovel" / "backups" / f"ch{chapter:04d}_ok").mkdir(parents=True, exist_ok=True)
+    import shutil
+    snapshot = project_root / ".webnovel" / "backups" / f"ch{chapter:04d}_ok"
+    for name in ("正文", ".story-system"):
+        shutil.copytree(project_root / name, snapshot / name)
+
+
+def test_prior_chapter_does_not_borrow_latest_report(tmp_path: Path) -> None:
+    _write_success_case(tmp_path, chapter=1)
+    _write_review(tmp_path, chapter=2, blocking_count=1)
+    for stage in ("review", "write"):
+        report = build_user_report(tmp_path, stage=stage, chapter=1)
+        files = {item["path"] for item in report["files"]}
+        assert "审查报告/第1章审查报告.md" in {p.replace("\\", "/") for p in files}
+        assert all("第2章" not in path for path in files)
+        assert not report["issues"]["must_handle"]
+    assert build_user_report(tmp_path, stage="review", chapter=2)["issues"]["must_handle"]
 
 
 def test_render_write_report_success(tmp_path: Path) -> None:

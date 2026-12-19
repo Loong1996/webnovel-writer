@@ -87,6 +87,8 @@ PASSTHROUGH_TOOLS = {
     "archive",
     "init",
     "story-system",
+    "repair-book",
+    "revision",
     "memory-contract",
     "project-memory",
 }
@@ -470,7 +472,7 @@ def main() -> None:
     run_ledger_sub = p_run_ledger.add_subparsers(dest="ledger_action", required=True)
     p_record_write_step = run_ledger_sub.add_parser("record-write-step", help="记录写章步骤状态")
     p_record_write_step.add_argument("--chapter", type=int, required=True, help="目标章节号")
-    p_record_write_step.add_argument("--step", choices=["draft", "review", "data", "commit", "projection", "backup"], required=True)
+    p_record_write_step.add_argument("--step", choices=["draft", "review", "polish", "data", "commit", "projection", "backup"], required=True)
     p_record_write_step.add_argument("--status", required=True)
     p_record_write_step.add_argument("--mode", default="default")
     p_record_write_step.add_argument("--inputs-json", default="{}")
@@ -560,6 +562,8 @@ def main() -> None:
 
     p_memory_contract = sub.add_parser("memory-contract", help="转发到 memory_cli.py")
     p_memory_contract.add_argument("args", nargs=argparse.REMAINDER)
+    sub.add_parser("repair-book", help="预览或修复派生合同和伏笔").add_argument("args", nargs=argparse.REMAINDER)
+    sub.add_parser("revision", help="创建或核对独立修订仓").add_argument("args", nargs=argparse.REMAINDER)
 
     p_project_memory = sub.add_parser("project-memory", help="转发到 project_memory.py")
     p_project_memory.add_argument("args", nargs=argparse.REMAINDER)
@@ -567,6 +571,7 @@ def main() -> None:
     p_review_pipeline = sub.add_parser("review-pipeline", help="转发到 review_pipeline.py")
     p_review_pipeline.add_argument("--chapter", type=int, required=True, help="目标章节号")
     p_review_pipeline.add_argument("--review-results", required=True, help="reviewer 原始结果 JSON 文件")
+    p_review_pipeline.add_argument("--review-mode", choices=["default", "fast"], help="校验本次 reviewer 的输出契约")
     p_review_pipeline.add_argument("--metrics-out", default="", help="metrics 输出文件")
     p_review_pipeline.add_argument("--report-file", default="", help="审查报告路径")
     p_review_pipeline.add_argument("--save-metrics", action="store_true", help="直接写入 index.db")
@@ -651,6 +656,10 @@ def main() -> None:
         raise SystemExit(_run_script("extract_chapter_context.py", return_args))
     if tool == "story-system":
         raise SystemExit(_run_script("story_system.py", [*forward_args, *rest]))
+    if tool == "repair-book":
+        raise SystemExit(_run_script("repair_book.py", [*forward_args, *rest]))
+    if tool == "revision":
+        raise SystemExit(_run_script("revision.py", [*forward_args, *rest]))
     if tool == "story-events":
         return_args = [*forward_args, "--limit", str(args.limit)]
         if args.chapter:
@@ -679,6 +688,8 @@ def main() -> None:
             "--chapter", str(args.chapter),
             "--review-results", str(args.review_results),
         ]
+        if args.review_mode:
+            return_args.extend(["--review-mode", args.review_mode])
         if args.metrics_out:
             return_args.extend(["--metrics-out", str(args.metrics_out)])
         if args.report_file:

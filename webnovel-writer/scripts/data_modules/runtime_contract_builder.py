@@ -20,16 +20,19 @@ class RuntimeContractBuilder:
         anti_patterns = self._load_anti_patterns()
         plot = self._load_plot_structure(chapter)
         volume = self._resolve_volume(chapter)
+        constraints = master.master_constraints
+        volume_goal = (constraints.get("volume_goals") or {}).get(str(volume))
+        tone = constraints.get("core_tone")
 
         volume_brief = VolumeBrief.model_validate(
             {
                 "meta": {"schema_version": "story-system/v1", "contract_type": "VOLUME_BRIEF"},
-                "volume_goal": {"summary": f"第{volume}卷延续 {master.route.get('primary_genre', '')} 的主冲突"},
-                "selected_tropes": [master.route.get("primary_genre", "")],
+                "volume_goal": {"summary": volume_goal or f"第{volume}卷延续 {master.route.get('primary_genre', '')} 的主冲突"},
+                "selected_tropes": constraints.get("themes") or [master.route.get("primary_genre", "")],
                 "selected_pacing": {"wave": master.master_constraints.get("pacing_strategy", "")},
                 "selected_scenes": list(plot.get("cpns") or []),
                 "anti_patterns": [row.get("text", "") for row in anti_patterns if row.get("text")],
-                "system_constraints": [master.master_constraints.get("core_tone", "")] if master.master_constraints.get("core_tone") else [],
+                "system_constraints": ([tone] if tone else []) + list(constraints.get("constraints") or []),
                 "overrides": {"locked": {}, "append_only": {}, "override_allowed": {}},
             }
         ).model_dump()
@@ -38,7 +41,7 @@ class RuntimeContractBuilder:
                 "meta": {"schema_version": "story-system/v1", "contract_type": "REVIEW_CONTRACT"},
                 "must_check": list(plot.get("mandatory_nodes") or []),
                 "blocking_rules": list(plot.get("prohibitions") or []),
-                "genre_specific_risks": [master.route.get("primary_genre", "")] if master.route.get("primary_genre") else [],
+                "genre_specific_risks": constraints.get("risks") or ([master.route["primary_genre"]] if master.route.get("primary_genre") else []),
                 "anti_patterns": volume_brief["anti_patterns"],
                 "system_constraints": volume_brief["system_constraints"],
                 "review_thresholds": {"blocking_count": 0, "missed_nodes": 0},

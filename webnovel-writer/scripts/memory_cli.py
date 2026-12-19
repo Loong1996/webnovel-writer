@@ -39,7 +39,7 @@ def _json_out(data) -> None:
 
 def cmd_load_context(args: argparse.Namespace) -> None:
     adapter = _adapter(args.project_root)
-    pack = adapter.load_context(args.chapter)
+    pack = adapter.load_context(args.chapter, retrieve=not args.no_retrieval)
     _json_out(pack.to_dict())
 
 
@@ -83,6 +83,7 @@ def main() -> None:
 
     p_load = sub.add_parser("load-context", help="加载章节上下文基础包")
     p_load.add_argument("--chapter", type=int, required=True)
+    p_load.add_argument("--no-retrieval", action="store_true", help="跳过历史混合检索")
 
     p_entity = sub.add_parser("query-entity", help="查询实体快照")
     p_entity.add_argument("--id", required=True, help="实体 ID")
