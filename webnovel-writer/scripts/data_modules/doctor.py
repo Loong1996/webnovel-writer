@@ -381,6 +381,11 @@ def _book_checks(root: Path, chapter: int, *, deep: bool) -> list[dict[str, Any]
     try:
         notes = inspect_contracts(root, chapter)
         if deep:
+            from data_modules.state_projection_writer import StateProjectionWriter
+            current, _ = _read_json(root / ".webnovel/state.json")
+            fields = StateProjectionWriter(root).reconcile_protagonist(current)
+            if set(fields) - {"entity_id"}:
+                notes.append(("protagonist", "主角卡与已接受的实体状态不一致，请核对 " + "、".join(fields)))
             for row in loop_repairs(root):
                 notes.append(("loop", f"第{row['chapter']}章已回收 {row['ref']}，当前伏笔记录仍有冲突。"))
     except (ValueError, TypeError, AttributeError, OSError, KeyError) as exc:

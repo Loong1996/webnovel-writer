@@ -36,6 +36,8 @@ def repair(root: Path, *, backup: Path | None = None, refresh: bool = False) -> 
     contracts = {}
     targets = set()
     closures = loop_repairs(root)
+    writer = StateProjectionWriter(root)
+    protagonist = writer.reconcile_protagonist(state)
     for path in paths.chapters_dir.glob("chapter_*.json"):
         number = re.fullmatch(r"chapter_(\d+)\.json", path.name)
         if not number:
@@ -55,7 +57,10 @@ def repair(root: Path, *, backup: Path | None = None, refresh: bool = False) -> 
                         if p.parent in (paths.chapters_dir, paths.root)])
     if closures:
         targets.update([state_file, root / ".webnovel" / "memory_scratchpad.json"])
+    if protagonist:
+        targets.add(state_file)
     result = {"applied": False, "chapters": sorted(contracts), "closures": [r["ref"] for r in closures],
+              "protagonist_fields": protagonist,
               "paths": sorted(p.relative_to(root).as_posix() for p in targets)}
     if not targets or not backup:
         return result
@@ -80,8 +85,10 @@ def repair(root: Path, *, backup: Path | None = None, refresh: bool = False) -> 
     for chapter, contract in sorted(contracts.items()):
         persist_story_seed(root, contract["master_setting"], contract["chapter_brief"], contract["anti_patterns"])
         persist_runtime_contracts(root, chapter, *builder.build_for_chapter(chapter))
+    if protagonist:
+        with writer._locked_state() as data:
+            writer.reconcile_protagonist(data)
     if closures:
-        writer = StateProjectionWriter(root)
         memory = MemoryWriter(DataModulesConfig.from_project_root(root))
         for fix in closures:
             chapter = fix["chapter"]

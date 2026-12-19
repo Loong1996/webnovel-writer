@@ -183,3 +183,28 @@ def test_same_text_is_not_a_stable_loop_identity(tmp_path):
     writer.apply_commit_projection(commit(2, close("second")))
     writer.apply_commit_projection(payload)
     assert [row.id for row in MemoryContractAdapter(cfg).get_open_loops()] == ["evt-1"]
+
+
+def test_protagonist_signal_follows_later_deltas_and_repairs_only_corroborated_data(tmp_path):
+    root = tmp_path / "book"
+    state_file = save(root / ".webnovel/state.json", {"protagonist_state": {"name": "阿桥"}})
+    writer = StateProjectionWriter(root)
+    for n in (1, 2):
+        payload = commit(n)
+        fields = payload["extraction_result"]
+        fields["entity_deltas"] = [{"entity_id": "qiao", "payload": {"is_protagonist": True}}] if n == 1 else []
+        fields["state_deltas"] = [{"entity_id": "qiao", "field": "location.current", "new": f"门{n}"}]
+        save(root / f".story-system/commits/chapter_{n:03d}.commit.json", payload)
+        writer.apply(payload)
+    data = read(state_file)
+    assert data["protagonist_state"]["location"]["current"] == "门2"
+    assert data["protagonist_state"].pop("entity_id") == "qiao"
+    data["protagonist_state"]["location"]["current"] = "门1"
+    save(state_file, data)
+    assert _book_checks(root, 2, deep=True)[0]["id"] == "book.protagonist"
+    assert repair(root, backup=tmp_path / "p.zip")["protagonist_fields"] == ["location.current", "entity_id"]
+    assert read(state_file)["protagonist_state"]["location"]["current"] == "门2"
+    assert repair(root)["paths"] == []
+    data["entity_state"]["qiao"]["location"]["current"] = "未知"
+    assert writer.reconcile_protagonist(data) == ["entity_id"]
+    assert data["protagonist_state"]["location"]["current"] == "门1"

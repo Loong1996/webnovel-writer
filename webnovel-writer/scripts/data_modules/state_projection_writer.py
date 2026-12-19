@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -11,7 +12,7 @@ import filelock
 
 from .commit_artifacts import entity_delta_metadata, extraction_dict, extraction_list, extraction_text, set_state_path
 from .story_contracts import read_json_if_exists
-from .loop_events import loop_key, loop_text, resolve_closures
+from .loop_events import accepted_commits, loop_key, loop_text, resolve_closures
 
 try:
     from chapter_paths import find_chapter_file
@@ -74,6 +75,10 @@ class StateProjectionWriter:
             chapter_status = progress.setdefault("chapter_status", {})
 
             protagonist_ids = self._collect_protagonist_ids(commit_payload, state)
+            if len(protagonist_ids) == 1:
+                state.setdefault("protagonist_state", {})["entity_id"] = next(iter(protagonist_ids))
+            elif not protagonist_ids and state.get("protagonist_state", {}).get("entity_id"):
+                state["protagonist_state"].pop("entity_id")
 
             applied_count = 0
             for delta in self._collect_state_deltas(commit_payload):
@@ -236,6 +241,46 @@ class StateProjectionWriter:
             ):
                 ids.add(eid)
         return ids
+
+    def reconcile_protagonist(self, state: dict) -> list[str]:
+        """Only repair fields corroborated by both accepted history and entity_state."""
+        principal = state.get("protagonist_state") or {}
+        candidates = set()
+        known = {}
+        for commit in accepted_commits(self.project_root):
+            candidates.update(self._collect_protagonist_ids(commit, {"protagonist_state": {"name": principal.get("name")}}))
+            for delta in extraction_list(commit, "entity_deltas"):
+                if isinstance(delta, dict) and entity_delta_metadata(delta).get("is_protagonist") is False:
+                    candidates.discard(delta.get("entity_id") or delta.get("id"))
+            for delta in self._collect_state_deltas(commit):
+                if delta.get("entity_id") and delta.get("field") and "new" in delta:
+                    known[(delta["entity_id"], delta["field"])] = delta["new"]
+        if len(candidates) != 1:
+            return []
+        key = next(iter(candidates))
+        if principal.get("entity_id", key) != key:
+            return []
+        entity = (state.get("entity_state") or {}).get(key) or {}
+        if not entity:
+            return []
+        updates = []
+        target = deepcopy(principal)
+        for (eid, field), value in known.items():
+            if key != eid or field == "entity_id":
+                continue
+            current, projected = entity, target
+            for part in str(field).split("."):
+                current = current.get(part, object()) if isinstance(current, dict) else object()
+                projected = projected.get(part, object()) if isinstance(projected, dict) else object()
+            if current == value and projected != value:
+                self._set_path(target, field, value)
+                updates.append(field)
+        if not target.get("entity_id"):
+            updates.append("entity_id")
+            target["entity_id"] = key
+        if updates:
+            state["protagonist_state"] = target
+        return updates
 
     def _apply_foreshadowing(self, state: dict, chapter: int, commit_payload: dict) -> int:
         """把 open_loop 事件聚合进 plot_threads.foreshadowing（issue #130）。
